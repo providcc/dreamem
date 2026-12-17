@@ -37,6 +37,16 @@ def render_template(path, command):
     ).encode()
 
 
+def is_original_codex_hooks(path, content):
+    # Only upgrade the exact generated file from before we added review labels.
+    expected = json.loads(content)
+    for groups in expected["hooks"].values():
+        for group in groups:
+            for hook in group["hooks"]:
+                hook.pop("statusMessage", None)
+    return path.read_bytes() == (json.dumps(expected, indent=2) + "\n").encode()
+
+
 def install(client, remove=False):
     if client not in (*PATHS, "all"):
         raise ValueError("Choose all, claude, codex, antigravity or opencode")
@@ -67,6 +77,10 @@ def install(client, remove=False):
                     key == "claude"
                     and path.name == "README.md"
                     and sha256(path.read_bytes()).hexdigest() == OLD_CLAUDE_README
+                ) or (
+                    key == "codex"
+                    and path.name == "hooks.json"
+                    and is_original_codex_hooks(path, content)
                 ):
                     upgrades.add(path)
                 else:
@@ -96,7 +110,7 @@ def install(client, remove=False):
             print(f'codex plugin marketplace add "{dst}"')
             print("codex plugin add dreamem@dreamem-local")
             print(
-                "Review and trust hooks. Check ~/.codex/config.toml [features] memories = false"
+                "Review Dreamem in /hooks before first use. Check ~/.codex/config.toml [features] memories = false"
             )
         elif key == "opencode":
             print(

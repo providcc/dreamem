@@ -72,6 +72,25 @@ def test_plugin_lifecycle(tmp_path):
     assert ts.read_text() == "manually updated"
 
 
+def test_codex_hook_labels_and_upgrade(tmp_path):
+    cli("attach", "--client", "codex")
+    path = next((tmp_path / PATHS["codex"]).rglob("hooks.json"))
+    current = path.read_bytes()
+    old = json.loads(current)
+    labels = {
+        groups[0]["hooks"][0].pop("statusMessage") for groups in old["hooks"].values()
+    }
+    assert len(labels) == 3 and all(label.startswith("Dreamem: ") for label in labels)
+    path.write_text(json.dumps(old, indent=2) + "\n")
+    cli("attach", "--client", "codex")
+    assert path.read_bytes() == current
+    old["hooks"]["SessionStart"][0]["hooks"][0]["command"] = "custom"
+    path.write_text(json.dumps(old, indent=2) + "\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        cli("attach", "--client", "codex")
+    assert json.loads(path.read_text()) == old
+
+
 def test_hook_watchdog():
     with subprocess.Popen(
         ["dreamem", "hook", "session-end", "--client", "codex"],

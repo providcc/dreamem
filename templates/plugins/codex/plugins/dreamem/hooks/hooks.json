@@ -7,7 +7,8 @@
             "type": "command",
             "command": "__DREAMEM_BIN__ hook session-start --client codex 2>/dev/null || true",
             "timeout": 1,
-            "additionalContextLimit": 13000
+            "additionalContextLimit": 13000,
+            "statusMessage": "Dreamem: Load memory index"
           }
         ]
       }
@@ -18,7 +19,8 @@
           {
             "type": "command",
             "command": "__DREAMEM_BIN__ hook pre-compact --client codex 2>/dev/null || true",
-            "timeout": 1
+            "timeout": 1,
+            "statusMessage": "Dreamem: Refresh memory before compaction"
           }
         ]
       }
@@ -29,7 +31,8 @@
           {
             "type": "command",
             "command": "__DREAMEM_BIN__ hook session-end --client codex 2>/dev/null || true",
-            "timeout": 1
+            "timeout": 1,
+            "statusMessage": "Dreamem: Save redacted user messages locally"
           }
         ]
       }
