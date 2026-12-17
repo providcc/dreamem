@@ -1,8 +1,12 @@
 import json
 import shlex
 import sys
+from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
+
+# Accept the original, unedited Claude README when upgrading an existing install.
+OLD_CLAUDE_README = "75f269542abea41a9489bca2af5a9a4d8e68aa6d30c0007130c87cffb4bc4099"
 
 PATHS = {
     "claude": ".claude/plugins/dreamem",
@@ -50,6 +54,7 @@ def install(client, remove=False):
         }
         if not paths:
             raise RuntimeError(f"Missing templates: {key}")
+        upgrades = set()
         for path, content in paths.items():
             if any(
                 x.is_symlink()
@@ -58,10 +63,19 @@ def install(client, remove=False):
             ):
                 raise ValueError(f"Refusing symlink: {path}")
             if path.exists() and path.read_bytes() != content:
-                raise ValueError(f"Preserving modified file: {path}")
+                if (
+                    key == "claude"
+                    and path.name == "README.md"
+                    and sha256(path.read_bytes()).hexdigest() == OLD_CLAUDE_README
+                ):
+                    upgrades.add(path)
+                else:
+                    raise ValueError(f"Preserving modified file: {path}")
         for path, content in paths.items():
             if remove:
                 path.unlink(missing_ok=True)
+            elif path in upgrades:
+                path.write_bytes(content)
             elif not path.exists():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("xb") as out:

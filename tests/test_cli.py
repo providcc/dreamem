@@ -2,8 +2,6 @@ import json
 import os
 import subprocess
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -37,7 +35,7 @@ def test_cli_smoke(tmp_path):
         "codex",
         data='{"role":"user","content":"short answers"}',
     )
-    assert "llm_skipped" in cli("dream", "--force", "--dry-run")
+    assert json.loads(cli("dream", "--force", "--dry-run"))["consumed"] == 1
     assert json.loads(cli("status"))["inbox"] == 1
     for event in ["session-start", "session-end"]:
         for bad in ["", "{", '{"role":"user","content":"test"}']:
@@ -87,65 +85,24 @@ def test_hook_watchdog():
             process.kill()
 
 
-def test_local_http_dream(tmp_path):
-    requests = []
+def test_background_dream(tmp_path):
+    import time
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            requests.append(
-                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            )
-            assert self.path == "/v1/chat/completions"
-            assert self.headers["Authorization"] == "Bearer local-test"
-            answers = [
-                {},
-                {
-                    "signals": [
-                        {
-                            "target": "NEW:feedback_style.md",
-                            "description": "style",
-                            "content": "concise",
-                            "confidence": 0.9,
-                            "is_project_specific": False,
-                        }
-                    ]
-                },
-                {"patches": [{"op": "ADD", "content": "short answers"}]},
-            ]
-            body = {
-                "choices": [
-                    {"message": {"content": json.dumps(answers[len(requests) - 1])}}
-                ]
-            }
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps(body).encode())
-
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            cli(
-                "hook",
-                "session-end",
-                "--client",
-                "opencode",
-                data='[{"role":"user","content":"short answers sk-sample1234"}]',
-            )
-            result = cli(
-                "dream",
-                "--force",
-                USER_MEM_LLM_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
-                USER_MEM_LLM_API_KEY="local-test",
-                USER_MEM_LLM_MODEL="local-test",
-                NO_PROXY="127.0.0.1",
-            )
-            assert json.loads(result)["consumed"] == 1
-            assert "short answers" in cli("inspect", "feedback_style.md")
-            assert "sample1234" not in str(requests) and len(requests) == 3
-        finally:
-            server.shutdown()
-            thread.join()
+    for _ in range(5):
+        cli(
+            "hook",
+            "session-end",
+            "--client",
+            "opencode",
+            data='[{"role":"user","content":"Always reply in English"}]',
+        )
+    inbox = tmp_path / "memory/.inbox"
+    deadline = time.monotonic() + 5
+    while list(inbox.glob("*.md")) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not list(inbox.glob("*.md"))
+    assert "默认用英文回复" in cli("inspect", "feedback_style.md")
+    assert json.loads(cli("status"))["last_result"]["consumed"] == 5
 
 
 @pytest.mark.parametrize("event", ["session-start", "pre-compact", "session-end"])

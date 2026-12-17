@@ -1,15 +1,14 @@
 import json
 import re
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime
 
-from . import prompts
-from .config import MAX_TOPIC_FILES, memory_dir
+from .config import MAX_TOPIC_FILES, TURN_BREAK, memory_dir
 from .hook import STATE, due
-from .llm_client import Client
-from .models import Entry, Patch, Signal
+from .models import Entry
 from .parser import annotate
+from .preferences import extract_signals, plan_patches
 from .redactor import redact
 from .store import (
     NAME,
@@ -17,59 +16,11 @@ from .store import (
     Store,
     add_block,
     ensure_dedicated,
-    index_for,
     lock,
     new_id,
     new_topic,
     safe_path,
 )
-
-
-def signals_from(data):
-    if (
-        not isinstance(data, dict)
-        or set(data) != {"signals"}
-        or not isinstance(data["signals"], list)
-    ):
-        raise ValueError("Expected signals array")
-    signals = [Signal(**item) for item in data["signals"]]
-    for s in signals:
-        if not (
-            type(s.confidence) in (int, float)
-            and 0 <= s.confidence <= 1
-            and type(s.is_project_specific) is bool
-            and isinstance(s.tags, list)
-            and all(
-                isinstance(v, str)
-                for v in [s.target, s.content, s.description, *s.tags]
-            )
-            and NAME.fullmatch(s.target.removeprefix("NEW:"))
-            and s.content.strip()
-        ):
-            raise ValueError("Invalid signal")
-    return signals
-
-
-def patches_from(data):
-    if (
-        not isinstance(data, dict)
-        or set(data) - {"patches", "conflict_note"}
-        or not isinstance(data.get("patches"), list)
-        or not isinstance(data.get("conflict_note"), (str, type(None)))
-    ):
-        raise ValueError("Expected patches array and optional conflict_note")
-    patches = [Patch(**item) for item in data["patches"]]
-    for p in patches:
-        if not (
-            p.op in ("ADD", "UPDATE", "RETIRE", "NOOP")
-            and isinstance(p.content, str)
-            and isinstance(p.reason, str)
-            and isinstance(p.target_id, (str, type(None)))
-            and (p.op not in ("UPDATE", "ADD") or p.content.strip())
-            and (p.op not in ("UPDATE", "RETIRE") or p.target_id)
-        ):
-            raise ValueError("Invalid patch")
-    return patches, data.get("conflict_note")
 
 
 def words(obj):
@@ -169,7 +120,7 @@ def inbox_files(root):
     )
 
 
-def dream(*, force=False, dry_run=False, now=None, client=None):
+def dream(*, force=False, dry_run=False, now=None):
     now = now or datetime.now().astimezone()
     root = memory_dir()
     ensure_dedicated(root)
@@ -181,14 +132,14 @@ def dream(*, force=False, dry_run=False, now=None, client=None):
     # Preview must never create even a lock file.
     try:
         with nullcontext() if dry_run and not guard.exists() else lock(guard, 0):
-            return _run(root, now, force, dry_run, client)
+            return _run(root, now, force, dry_run)
     except TimeoutError as exc:
         if ".dream.lock" in str(exc):
             return None
         raise
 
 
-def _run(root, now, force, dry_run, client):
+def _run(root, now, force, dry_run):
     batch = inbox_files(root)
     if not force and not due(root, now, len(batch)):
         return None
@@ -199,50 +150,24 @@ def _run(root, now, force, dry_run, client):
     tx = Changes(root, now.date())
     tx.cold_archive()
     changes = {}
-    # Keep request sizes finite and leave any later messages for the next run.
+    # Only remove files in this snapshot after Git has committed the batch.
     inbox = {p: p.read_bytes() for p in batch[:25]}
-    if inbox:
-        try:
-            client = client or Client()
-        except ValueError as error:
-            if dry_run:
-                return {
-                    "archived": tx.archived,
-                    "files": sorted(tx.files),
-                    "llm_skipped": str(error),
-                }
-            raise
-        data = {
-            "index": redact(index_for(tx.catalog)),
-            "sessions": [redact(raw.decode())[:4000] for raw in inbox.values()],
-        }
-        signals = client.complete(prompts.STAGE1, data, signals_from)
-        for name, group in route_signals(signals, tx).items():
-            first = group[0]
-            topic = (
-                tx.topic(name)
-                if name in tx.catalog
-                else new_topic(
-                    name,
-                    redact(first.description)[:140],
-                    [redact(t) for t in first.tags],
-                    tx.today,
-                )
-            )
-            data = {
-                "filename": name,
-                "signals": [asdict(s) for s in group],
-                "pinned_blocks": [redact(p.raw) for p in topic.pins],
-                "mutable_entries": {
-                    k: redact(e.content) for k, e in topic.entries.items()
-                },
-            }
-            patches, note = client.complete(prompts.STAGE2, data, patches_from)
-            if note:
-                tx.notice(f"{name}: {redact(note)[:500]}")
-            reasons = apply_entry_patches(tx, name, topic, patches)
-            if reasons:
-                changes[name] = reasons
+    signals = extract_signals(
+        turn for raw in inbox.values() for turn in raw.decode()[:4000].split(TURN_BREAK)
+    )
+    for name, group in route_signals(signals, tx).items():
+        first = group[0]
+        topic = (
+            tx.topic(name)
+            if name in tx.catalog
+            else new_topic(name, first.description, first.tags, tx.today)
+        )
+        patches, note = plan_patches(topic, group)
+        if note:
+            tx.notice(f"{name}: {note}")
+        reasons = apply_entry_patches(tx, name, topic, patches)
+        if reasons:
+            changes[name] = reasons
 
     report = {
         "archived": tx.archived,

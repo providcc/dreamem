@@ -5,7 +5,7 @@ description = "Local Markdown memory across coding agents"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["mcp>=1.12,<2", "typer>=0.16", "pyyaml>=6", "httpx>=0.27"]
+dependencies = ["mcp>=1.12,<2", "typer>=0.16", "pyyaml>=6"]
 
 [project.scripts]
 dreamem = "dreamem.cli:app"

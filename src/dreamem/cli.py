@@ -3,7 +3,7 @@ import sys
 
 
 def app():
-    # Start the hook watchdog before importing Typer, MCP, PyYAML or HTTP clients.
+    # Start the hook watchdog before importing Typer, MCP or PyYAML.
     if sys.argv[1:2] == ["hook"] and "--help" not in sys.argv[2:]:
         from .hook import main
 
@@ -42,7 +42,7 @@ def app():
 
     @cli.command()
     def dream(force: bool = False, dry_run: bool = False):
-        """Consolidate inbox signals. A preview may contact the configured LLM."""
+        """Consolidate explicit preferences and archive cold topics locally."""
         from .dream import dream as process
 
         report = process(force=force, dry_run=dry_run)

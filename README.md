@@ -1,9 +1,9 @@
 # Dreamem
 
 Shared user memory for Claude Code, Codex, Antigravity and OpenCode V2.
-Markdown files, local Git history, six MCP tools and optional model-assisted consolidation.
+Markdown files, local Git history and six MCP tools. No extra API key, model service or daemon.
 
-把“请用中文回复”“先给最小复现步骤”这样的长期偏好存进一份本地记忆。四个客户端启动时只载入索引，需要细节再读取主题。仓库规则和当前任务留给各端的项目记忆。
+**无需额外 API Key。** 把“请用中文回复”“先给最小复现步骤”这样的长期偏好存进一份本地记忆。四个客户端启动时只载入索引，需要细节再读取主题。仓库规则和当前任务留给各端的项目记忆。
 
 ## 安装与试用
 
@@ -13,21 +13,21 @@ Markdown files, local Git history, six MCP tools and optional model-assisted con
 git clone https://github.com/providcc/dreamem.git
 cd dreamem
 uv tool install --editable .
-dreamem init
-dreamem status
-dreamem inspect
+dreamem attach --client claude
 ```
+
+把 `claude` 换成你使用的客户端，按命令输出启用插件。首次写入自动初始化。可以试着对 Agent 说“请记住，我习惯先看最小复现，再看修复方案”，然后用 `dreamem inspect` 查看主题索引。
 
 可执行文件目录可用 `uv tool dir --bin` 查看，默认通常为 `~/.local/bin`。如果命令不在当前 PATH，使用 `"$(uv tool dir --bin)/dreamem"`。可编辑安装需要保留源码目录。兼容命令名 `user-mem`。
 
-**隐私提示**　启用插件后，会话结束或空闲时可能将用户发言写到本机明文收件箱。长代码块和常见密钥会被过滤，正则无法覆盖所有敏感信息。若只需要手动管理，用下方 MCP 配置即可，无需安装 Hook。默认没有模型地址。配置模型后，自动整理和满足门槛的预览都可能将文本发送给该服务。请先确认服务可信及数据使用权限。
+**隐私提示**　启用插件后，会话结束或空闲时可能将用户发言写到本机明文收件箱。长代码块和常见密钥会被过滤，正则无法覆盖所有敏感信息。若只需要手动管理，用下方 MCP 配置即可，无需安装 Hook。Dreamem 不向外部服务上传收件箱。索引与 MCP 返回的内容会进入当前 Agent 的上下文，适用该客户端的数据处理设置。
 
 ## 连接客户端
 
 ```sh
 dreamem attach --client all
 # 也可以单独选 claude、codex、antigravity 或 opencode
-dreamem detach --client all
+# 卸载时执行 dreamem detach --client all
 ```
 
 `attach` 在用户目录生成插件，输出后续启用步骤。Hook 和 MCP 使用安装时的绝对路径，无需通过 shell 查找命令。Hook 绕过 Typer 和第三方依赖，有 230 ms 的进程内超时，异常时静默放行。解释器启动、操作系统调度与宿主排队时间不受进程内计时器控制。
@@ -58,30 +58,26 @@ OpenCode 的对应格式为 `{"mcp":{"dreamem":{"type":"local","command":["/abso
 | `umem_search(keyword, include_archive=true)` | 同文件内匹配全部关键词，忽略大小写 |
 | `umem_restore(filename, entry_id?)` | 从冷归档恢复主题或条目 |
 
-## 离线整理与模型边界
+## 记忆如何写入和整理
 
-| 环境变量 | 说明 |
-| --- | --- |
-| `USER_MEM_DIR` | 默认 `~/.user-memory`。指定项目之外的独立绝对路径，所有客户端共用。 |
-| `USER_MEM_LLM_BASE_URL` | OpenAI 兼容服务根地址，通常以 `/v1` 结尾，客户端追加 `/chat/completions`。 |
-| `USER_MEM_LLM_MODEL` | 支持 JSON object 输出的模型名 |
-| `USER_MEM_LLM_API_KEY` | 从密钥管理器注入，避免写入插件或 Git |
+**对话中**，当前 Agent 判断哪些信息适用于其他项目，并通过 `umem_save` 保存或更新。个人环境、开发习惯、工作流和常用资料都可以这样记录。是否调用工具取决于客户端及其授权。Dreamem 无需单独登录，也不会读取客户端凭据、启动第二个 Agent 或额外请求模型。
 
-让启动 Agent 的进程继承这些变量。模型可以运行在本地。未配置时 MCP、索引和收件箱仍可用。若有待处理消息但缺少模型设置，预览仅报告规则归档和跳过原因，正式整理保留消息。
+**会话结束后**，Hook 将脱敏发言放入本地收件箱。累计 5 份且距上次成功整理满 24 小时后，启动一次短时本地整理。首次无时间限制，每批最多处理 25 份，完成后进程退出。
+
+- 离线 Dream 只补录明确表达长期意图的中英文回复语言和详略偏好，例如“以后用中文回复”和“I prefer short answers”。它跳过可识别的重复项，遇到置顶内容或相互矛盾的选项时写入 `.dream_notices.md`。其他自由文本的语义判断由会话中的 Agent 完成。
+- 普通主题最近使用与更新均已满 120 天且 hits 少于 3 次，或 180 天未使用，移入冷区。profile 两档各延长 60 天。超过 70 行的热文件移出 180 天未更新的普通条目。
+- 提交前检查并发修改，重建索引、记录状态并提交本地 Git。成功后清理本批收件箱，**包括没有匹配规则的发言**。整理失败时保留本批消息。升级前若有需要留存的旧版收件箱，请先备份。
+
+默认目录为 `~/.user-memory`。唯一可选设置 `USER_MEM_DIR` 可指定项目之外的独立目录。四端应使用相同路径。
 
 ```sh
-dreamem dream --force --dry-run
-dreamem dream --force
+dreamem status
+dreamem dream --force --dry-run   # 离线预览，无写入
+dreamem dream --force             # 立即整理，跳过时间和数量门槛
 dreamem inspect feedback_style.md
 dreamem inspect --archive feedback_style.md
 git -C "${USER_MEM_DIR:-$HOME/.user-memory}" log -p
 ```
-
-1. 收件箱达到 5 份且距上次成功整理满 24 小时，Hook 异步启动 Dream。首次无时间限制。`--force` 跳过门槛，独占锁避免重复运行。每批最多处理最早的 25 份消息。
-2. 在内存中计算冷归档。普通主题最近使用与更新均已满 120 天且 hits 少于 3 次，或 180 天未使用，移入冷区。profile 两档各延长 60 天。超过 70 行的热文件移出 180 天未更新的普通条目。
-3. 首轮模型仅接收索引和已清洗的消息。代码过滤项目专属或置信度低于 0.75 的信号。新主题与现有主题标签及描述的词集 Jaccard 相似度达到 0.5 时合并，满 25 个槽位时也选最相近主题。
-4. 第二轮只向模型提供命中主题的信号、只读块和可变条目。只接受 ADD、UPDATE、RETIRE、NOOP，忽略越权 ID。冲突记录在 `.dream_notices.md`。人工段落不会发给第二轮模型。项目归属的语义判断依赖模型和调用者，请定期复核。
-5. 提交前检查并发修改，按文件原子替换，重建索引，记录状态并提交本地 Git。提交后只删除本批已消费消息。模型失败时保留收件箱。`--dry-run` 不落盘，仍可能调用已配置的模型。
 
 ## 直接编辑 Markdown
 
@@ -123,6 +119,6 @@ uv run pytest -v
 uv build
 ```
 
-测试隔离 HOME、CODEX_HOME 和 USER_MEM_DIR，使用临时 Git 仓库、真实 MCP stdio 子进程、模拟模型及本机回环 HTTP 服务。无需真实 API 密钥。
+测试隔离 HOME、CODEX_HOME 和 USER_MEM_DIR，使用临时 Git 仓库、真实 MCP stdio 子进程和禁用网络的 Dream 测试。
 
 [MIT License](LICENSE)

@@ -8,6 +8,7 @@ MAX_FILE_LINES = 100
 TARGET_LINES = 85
 INDEX_BYTES = 12 * 1024
 INDEX_LINES = 100
+TURN_BREAK = "\n\n<!-- dreamem:next-turn -->\n\n"
 
 
 def memory_dir() -> Path:
