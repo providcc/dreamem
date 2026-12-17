@@ -14,7 +14,8 @@ def test_real_stdio(tmp_path):
             env={"USER_MEM_DIR": os.environ["USER_MEM_DIR"], "HOME": str(tmp_path)},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
-            await session.initialize()
+            info = await session.initialize()
+            assert "umem_list" in info.instructions
             tools = {t.name: t for t in (await session.list_tools()).tools}
             assert set(tools) == {
                 "umem_" + s

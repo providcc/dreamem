@@ -19,7 +19,7 @@ PATHS = {
 def executable():
     # Keep uv's stable bin symlink. Resolving it would embed the private tool venv.
     script = Path(sys.argv[0]).absolute().with_name("dreamem")
-    if script.is_file() and Path(sys.argv[0]).name in ("dreamem", "user-mem"):
+    if script.is_file() and Path(sys.argv[0]).name == "dreamem":
         return str(script)
     script = Path(sys.executable).parent / "dreamem"
     if not script.is_file():
@@ -90,7 +90,8 @@ def install(client, remove=False):
                 if path.exists() and not any(path.iterdir()):
                     path.rmdir()
         elif key == "claude":
-            print(f'claude --plugin-dir "{dst}"')
+            print(f'claude plugin marketplace add "{dst}" --scope user')
+            print("claude plugin install dreamem@dreamem-local --scope user")
         elif key == "codex":
             print(f'codex plugin marketplace add "{dst}"')
             print("codex plugin add dreamem@dreamem-local")
@@ -99,8 +100,20 @@ def install(client, remove=False):
             )
         elif key == "opencode":
             print(
+                "opencode mcp add --global dreamem -- " + shlex.quote(command) + " mcp"
+            )
+            print(
                 "MCP config:",
                 json.dumps(
-                    {"mcp": {"dreamem": {"type": "local", "command": [command, "mcp"]}}}
+                    {
+                        "mcp": {
+                            "servers": {
+                                "dreamem": {
+                                    "type": "local",
+                                    "command": [command, "mcp"],
+                                }
+                            }
+                        }
+                    }
                 ),
             )

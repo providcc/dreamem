@@ -40,7 +40,7 @@ def test_cli_smoke(tmp_path):
     for event in ["session-start", "session-end"]:
         for bad in ["", "{", '{"role":"user","content":"test"}']:
             result = subprocess.run(
-                ["user-mem", "hook", event, "--client", "claude"],
+                ["dreamem", "hook", event, "--client", "claude"],
                 check=False,
                 input=bad,
                 capture_output=True,

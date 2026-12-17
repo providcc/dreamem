@@ -4,7 +4,11 @@ from .config import TopicType
 from .hook import PROTOCOL
 from .store import Store
 
-server = FastMCP("dreamem", instructions=PROTOCOL)
+server = FastMCP(
+    "dreamem",
+    instructions=PROTOCOL
+    + "\nIf the user memory index is missing, call umem_list to load it.",
+)
 
 
 @server.tool()

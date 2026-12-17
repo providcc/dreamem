@@ -9,7 +9,6 @@ dependencies = ["mcp>=1.12,<2", "typer>=0.16", "pyyaml>=6"]
 
 [project.scripts]
 dreamem = "dreamem.cli:app"
-user-mem = "dreamem.cli:app"
 
 [dependency-groups]
 dev = ["pytest>=8"]

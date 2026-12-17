@@ -18,7 +18,7 @@ dreamem attach --client claude
 
 把 `claude` 换成你使用的客户端，按命令输出启用插件。首次写入自动初始化。可以试着对 Agent 说“请记住，我习惯先看最小复现，再看修复方案”，然后用 `dreamem inspect` 查看主题索引。
 
-可执行文件目录可用 `uv tool dir --bin` 查看，默认通常为 `~/.local/bin`。如果命令不在当前 PATH，使用 `"$(uv tool dir --bin)/dreamem"`。可编辑安装需要保留源码目录。兼容命令名 `user-mem`。
+可执行文件目录可用 `uv tool dir --bin` 查看，默认通常为 `~/.local/bin`。如果命令不在当前 PATH，使用 `"$(uv tool dir --bin)/dreamem"`。可编辑安装需要保留源码目录。
 
 **隐私提示**　启用插件后，会话结束或空闲时可能将用户发言写到本机明文收件箱。长代码块和常见密钥会被过滤，正则无法覆盖所有敏感信息。若只需要手动管理，用下方 MCP 配置即可，无需安装 Hook。Dreamem 不向外部服务上传收件箱。索引与 MCP 返回的内容会进入当前 Agent 的上下文，适用该客户端的数据处理设置。
 
@@ -34,10 +34,10 @@ dreamem attach --client all
 
 | 客户端 | 启用方式与冲突检查 |
 | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/hooks) | `claude --plugin-dir "$HOME/.claude/plugins/dreamem"`。保留原生项目 Auto Memory。SessionStart 注入索引，PreCompact 通过 stdout 提供摘要指引，SessionEnd 采集发言。 |
+| [Claude Code](https://code.claude.com/docs/en/hooks) | `claude --plugin-dir "$HOME/.claude/plugins/dreamem"`。需要长期启用时，执行 `claude plugin marketplace add "$HOME/.claude/plugins/dreamem" --scope user` 和 `claude plugin install dreamem@dreamem-local --scope user`，之后无需再传 `--plugin-dir`。保留原生项目 Auto Memory。SessionStart 注入索引，PreCompact 通过 stdout 提供摘要指引，SessionEnd 采集发言。 |
 | [Codex](https://developers.openai.com/plugins/build/plugins) | `codex plugin marketplace add "$HOME/.codex/plugins/dreamem-local"`，再执行 `codex plugin add dreamem@dreamem-local`，按宿主提示信任 Hook。检查 `~/.codex/config.toml` 的 `[features]` 下是否为 `memories = false`，避免全局双写。[压缩后重新触发 SessionStart](https://developers.openai.com/codex/hooks) 时刷新上下文。 |
 | [Antigravity](https://antigravity.google/docs/hooks/) | `~/.gemini/config/plugins/dreamem/`，重启后检查启用状态。使用 SessionStart 的 injectSteps 和 Stop 的 lastUserInput。当前协议没有独立的 PreCompact 事件。 |
-| [OpenCode V2](https://opencode.ai/docs/build/plugins/migrate-v1/) | `~/.config/opencode/plugins/dreamem/index.ts`。通过 prompt、context、compaction 与 session.idle 处理发言和索引。把 attach 输出的 MCP 片段合并到客户端配置，重启后检查。 |
+| [OpenCode V2](https://opencode.ai/docs/build/plugins/migrate-v1/) | `~/.config/opencode/plugins/dreamem/index.ts`。通过 prompt、context、compaction 与 session.idle 处理发言和索引。使用 attach 输出的 opencode mcp add 命令注册 MCP，重启后检查。 |
 
 只有主动执行宿主的安装命令才会更改宿主设置。Dreamem 自身不写全局 settings、hooks 或 config。移除时请先在宿主里停用插件并移除手动添加的 MCP 配置，Codex 还需移除已安装的插件和本地市场。再执行 `dreamem detach`，最后可运行 `uv tool uninstall dreamem`。卸载保留记忆和手改过的模板。更换安装位置前先 detach。
 
@@ -47,7 +47,7 @@ dreamem attach --client all
 {"mcpServers":{"dreamem":{"command":"/absolute/path/to/dreamem","args":["mcp"]}}}
 ```
 
-OpenCode 的对应格式为 `{"mcp":{"dreamem":{"type":"local","command":["/absolute/path/to/dreamem","mcp"]}}}`。
+OpenCode V2 可运行 `opencode mcp add --global dreamem -- /absolute/path/to/dreamem mcp`。若客户端没有注入索引，Agent 可用 `umem_list` 按需读取。
 
 | MCP 工具 | 用途 |
 | --- | --- |

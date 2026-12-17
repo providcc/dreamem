@@ -1,0 +1,16 @@
+{
+  "name": "dreamem-local",
+  "owner": {
+    "name": "Dreamem"
+  },
+  "plugins": [
+    {
+      "name": "dreamem",
+      "source": "./",
+      "description": "Shared Markdown user memory across coding agents."
+    }
+  ],
+  "metadata": {
+    "description": "Local Dreamem memory integration for Claude Code."
+  }
+}
