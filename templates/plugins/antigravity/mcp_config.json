@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dreamem": {
+      "command": "__DREAMEM_BIN__",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

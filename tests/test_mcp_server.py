@@ -1,0 +1,52 @@
+import asyncio
+import os
+import sys
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+def test_real_stdio(tmp_path):
+    async def exercise():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "dreamem.mcp_server"],
+            env={"USER_MEM_DIR": os.environ["USER_MEM_DIR"], "HOME": str(tmp_path)},
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            tools = {t.name: t for t in (await session.list_tools()).tools}
+            assert set(tools) == {
+                "umem_" + s
+                for s in ("list", "read", "save", "delete", "search", "restore")
+            }
+            assert (
+                len(tools["umem_save"].inputSchema["properties"]["type"]["enum"]) == 4
+            )
+
+            async def call(name, **kwargs):
+                result = await session.call_tool("umem_" + name, kwargs)
+                assert not result.isError, result.content
+                return str(result.content)
+
+            name = "profile_tools.md"
+            await call(
+                "save",
+                filename=name,
+                type="profile",
+                description="tools",
+                entry_content="Vim",
+            )
+            assert name in await call("list")
+            assert "hits: 1" in await call("read", filenames=[name])
+            path = tmp_path / "memory" / name
+            path.write_text(path.read_text().replace("pinned: false", "pinned: true"))
+            result = await session.call_tool("umem_delete", {"filename": name})
+            assert result.isError and "Pinned" in result.content[0].text
+            path.write_text(path.read_text().replace("pinned: true", "pinned: false"))
+            await call("delete", filename=name)
+            assert "archive" in await call("search", keyword="vim")
+            await call("restore", filename=name)
+            assert "Vim" in await call("read", filenames=[name])
+
+    asyncio.run(exercise())

@@ -1,0 +1,17 @@
+{
+  "name": "dreamem-local",
+  "plugins": [
+    {
+      "name": "dreamem",
+      "source": {
+        "source": "local",
+        "path": "./plugins/dreamem"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "dreamem",
+  "version": "0.1.0",
+  "description": "Shared Markdown user memory across coding agents.",
+  "author": {
+    "name": "Dreamem contributors"
+  },
+  "license": "MIT"
+}

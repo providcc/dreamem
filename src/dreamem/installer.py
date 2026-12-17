@@ -1,0 +1,92 @@
+import json
+import shlex
+import sys
+from importlib.resources import files
+from pathlib import Path
+
+PATHS = {
+    "claude": ".claude/plugins/dreamem",
+    "codex": ".codex/plugins/dreamem-local",
+    "antigravity": ".gemini/config/plugins/dreamem",
+    "opencode": ".config/opencode/plugins/dreamem",
+}
+
+
+def executable():
+    # Keep uv's stable bin symlink. Resolving it would embed the private tool venv.
+    script = Path(sys.argv[0]).absolute().with_name("dreamem")
+    if script.is_file() and Path(sys.argv[0]).name in ("dreamem", "user-mem"):
+        return str(script)
+    script = Path(sys.executable).parent / "dreamem"
+    if not script.is_file():
+        raise RuntimeError("Install Dreamem with uv tool install --editable .")
+    return str(script)
+
+
+def render_template(path, command):
+    template = path.read_text()
+    if path.name == "hooks.json":
+        command = shlex.quote(command)
+    # Escape only the contents of a JSON string. The same syntax works for TS.
+    return template.replace(
+        "__DREAMEM_BIN__", json.dumps(command, ensure_ascii=False)[1:-1]
+    ).encode()
+
+
+def install(client, remove=False):
+    if client not in (*PATHS, "all"):
+        raise ValueError("Choose all, claude, codex, antigravity or opencode")
+    templates = Path(str(files("dreamem"))) / "templates/plugins"
+    if not templates.exists():
+        templates = Path(__file__).resolve().parents[2] / "templates/plugins"
+    command = executable()
+    for key in PATHS if client == "all" else [client]:
+        src = templates / key
+        dst = Path.home() / PATHS[key]
+        paths = {
+            dst / p.relative_to(src): render_template(p, command)
+            for p in src.rglob("*")
+            if p.is_file()
+        }
+        if not paths:
+            raise RuntimeError(f"Missing templates: {key}")
+        for path, content in paths.items():
+            if any(
+                x.is_symlink()
+                for x in (path, *path.parents)
+                if x.is_relative_to(Path.home())
+            ):
+                raise ValueError(f"Refusing symlink: {path}")
+            if path.exists() and path.read_bytes() != content:
+                raise ValueError(f"Preserving modified file: {path}")
+        for path, content in paths.items():
+            if remove:
+                path.unlink(missing_ok=True)
+            elif not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as out:
+                    out.write(content)
+        print(f"{'Detached' if remove else 'Generated'} {dst}")
+        if remove:
+            for path in sorted(
+                {d for p in paths for d in p.parents if d.is_relative_to(dst)},
+                key=lambda d: len(d.parts),
+                reverse=True,
+            ):
+                if path.exists() and not any(path.iterdir()):
+                    path.rmdir()
+        elif key == "claude":
+            print(f'claude --plugin-dir "{dst}"')
+        elif key == "codex":
+            print(f'codex plugin marketplace add "{dst}"')
+            print("codex plugin add dreamem@dreamem-local")
+            print(
+                "Review and trust hooks. Check ~/.codex/config.toml [features] memories = false"
+            )
+        elif key == "opencode":
+            print(
+                "MCP config:",
+                json.dumps(
+                    {"mcp": {"dreamem": {"type": "local", "command": [command, "mcp"]}}}
+                ),
+            )

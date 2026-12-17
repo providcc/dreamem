@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__DREAMEM_BIN__ hook session-start --client codex 2>/dev/null || true",
+            "timeout": 1,
+            "additionalContextLimit": 13000
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__DREAMEM_BIN__ hook pre-compact --client codex 2>/dev/null || true",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__DREAMEM_BIN__ hook session-end --client codex 2>/dev/null || true",
+            "timeout": 1
+          }
+        ]
+      }
+    ]
+  }
+}

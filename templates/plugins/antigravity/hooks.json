@@ -1,0 +1,18 @@
+{
+  "dreamem": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "__DREAMEM_BIN__ hook session-start --client antigravity 2>/dev/null || true",
+        "timeout": 1
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "__DREAMEM_BIN__ hook session-end --client antigravity 2>/dev/null || true",
+        "timeout": 1
+      }
+    ]
+  }
+}
