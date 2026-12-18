@@ -49,5 +49,15 @@ def test_real_stdio(tmp_path):
             assert "archive" in await call("search", keyword="vim")
             await call("restore", filename=name)
             assert "Vim" in await call("read", filenames=[name])
+            await call(
+                "save",
+                filename=name,
+                type="profile",
+                description="tools",
+                entry_content="oversized\n" * 95,
+            )
+            result = await session.call_tool("umem_restore", {"filename": name})
+            assert result.isError and "Cannot restore" in result.content[0].text
+            assert "oversized" not in await call("read", filenames=[name])
 
     asyncio.run(exercise())

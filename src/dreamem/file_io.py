@@ -5,7 +5,10 @@ import os
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
+
+from .config import ERROR_LOG
 
 
 def safe_path(root, name):
@@ -51,3 +54,33 @@ def lock(path, timeout=3):
                     raise TimeoutError(f"Lock busy: {path.name}") from None
                 time.sleep(0.01)
         yield
+
+
+def log_error(root: Path, source: str, exc: BaseException):
+    try:
+        if not root.is_dir() or root.is_symlink():
+            return
+        path = safe_path(root, ERROR_LOG)
+        if path.is_symlink():
+            return
+        if path.exists() and path.stat().st_size > 32768:
+            data = path.read_bytes()[-16384:]
+            nl = data.find(b"\n")
+            trimmed = (data[nl + 1 :] if nl != -1 else data).decode(
+                "utf-8", errors="replace"
+            )
+            atomic(path, trimmed)
+        from .redactor import redact
+
+        msg = redact(" ".join(str(exc).split()))[:200]
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp} {source} {type(exc).__name__}: {msg}\n"
+        fd = os.open(
+            path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass

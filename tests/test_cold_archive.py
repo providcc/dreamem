@@ -80,3 +80,27 @@ def test_manual_overflow():
     assert (
         path.read_bytes() == before and NAME in (root / ".dream_notices.md").read_text()
     )
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_oversized_restore_fails_without_writing(whole):
+    store = Store(today=DAY)
+    ident = save(DAY, "large\n" * 95)
+    save(DAY, "keep me")
+    paths = [store.root / key for key in [NAME, "_archive/" + NAME, "MEMORY.md"]]
+    before = [p.read_bytes() for p in paths]
+    with pytest.raises(CapacityError, match="restore"):
+        store.restore(NAME, None if whole else ident)
+    assert [p.read_bytes() for p in paths] == before
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_restore_protects_requested_entries_over_newer_active_entries(whole):
+    store = Store(today=DAY)
+    ident = save(DAY - timedelta(days=5), "restore\n" * 78)
+    other = save(DAY, "newer\n" * 20)
+    store.restore(NAME, None if whole else ident)
+    active = parse((store.root / NAME).read_text())
+    assert set(active.entries) == {ident}
+    assert 85 < line_count(active) <= 100
+    assert set(parse((store.root / "_archive" / NAME).read_text()).entries) == {other}

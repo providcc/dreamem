@@ -179,3 +179,69 @@ def test_absolute_plugin_commands(tmp_path):
         assert (
             json.loads(mcp.read_text())["mcpServers"]["dreamem"]["command"] == command
         )
+
+
+def test_opencode_upgrade_and_dream_drain_and_status_errors(tmp_path):
+    from dreamem.config import ERROR_LOG
+
+    cli("attach", "--client", "opencode")
+    ts = tmp_path / PATHS["opencode"] / "index.ts"
+    current = ts.read_text()
+    old = current.replace(
+        """    await ctx.session.hook("prompt", (event) => {
+      const text = event.prompt?.text
+      if (!text) return
+      const messages = pending.get(event.sessionID) ?? []
+      messages.push(text)
+      pending.set(event.sessionID, messages)
+    })
+    await ctx.session.hook("context", async (event) => {
+      const text = contexts.get(event.sessionID) ?? await hook("session-start")
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
+    })
+    await ctx.session.hook("compaction", async (event) => {
+      const text = await hook("pre-compact")
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
+    })""",
+        """    await ctx.session.hook("prompt", (event) => {
+      const messages = pending.get(event.sessionID) ?? []
+      messages.push(event.prompt.text)
+      pending.set(event.sessionID, messages)
+    })
+    await ctx.session.hook("context", async (event) => {
+      const text = contexts.get(event.sessionID) ?? await hook("session-start")
+      contexts.set(event.sessionID, text)
+      if (text) event.system.push({ type: "text", text })
+    })
+    await ctx.session.hook("compaction", async (event) => {
+      const text = await hook("pre-compact")
+      contexts.set(event.sessionID, text)
+      if (text) event.system.push({ type: "text", text })
+    })""",
+    )
+    assert old != current
+    ts.write_text(old)
+    cli("attach", "--client", "opencode")
+    assert ts.read_text() == current
+
+    ts.write_text(old + "\n// user edit\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        cli("attach", "--client", "opencode")
+
+    cli("init")
+    inbox = tmp_path / "memory/.inbox"
+    for i in range(30):
+        (inbox / f"{i:02}.md").write_text("Always reply in Chinese" if i == 0 else f"msg {i}")
+    out = json.loads(cli("dream", "--force", "--drain"))
+    assert out["consumed"] == 30 and out["batches"] == 2
+    assert not list(inbox.iterdir())
+
+    (tmp_path / "memory" / ERROR_LOG).write_text("2026-12-18 dream RuntimeError: sample\n")
+    status = json.loads(cli("status"))
+    assert status["recent_errors"] == ["2026-12-18 dream RuntimeError: sample"]

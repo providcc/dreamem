@@ -4,11 +4,12 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 
-from .config import MAX_TOPIC_FILES, TURN_BREAK, memory_dir
+from .config import DELETIONS, MAX_TOPIC_FILES, TURN_BREAK, memory_dir
+from .file_io import log_error
 from .hook import STATE, due
 from .models import Entry
 from .parser import annotate
-from .preferences import extract_signals, plan_patches
+from .preferences import extract_signals, is_deleted_turn, plan_patches
 from .redactor import redact
 from .store import (
     NAME,
@@ -102,6 +103,7 @@ def apply_entry_patches(tx, name, topic, patches):
 
 def snapshot(root):
     files = [
+        safe_path(root, DELETIONS),
         *root.glob("*.md"),
         *safe_path(root, "_archive").glob("*.md"),
     ]
@@ -120,6 +122,19 @@ def inbox_files(root):
     )
 
 
+def _read_inbox_bytes(path) -> bytes:
+    with path.open("rb") as f:
+        return f.read(65536)
+
+
+def inbox_turns(inbox, deletions):
+    for _, (raw, recorded_ns) in inbox.items():
+        text = raw.decode("utf-8", errors="replace")[:4000]
+        for turn in text.split(TURN_BREAK):
+            if not is_deleted_turn(turn, recorded_ns, deletions):
+                yield turn
+
+
 def dream(*, force=False, dry_run=False, now=None):
     now = now or datetime.now().astimezone()
     root = memory_dir()
@@ -136,6 +151,12 @@ def dream(*, force=False, dry_run=False, now=None):
     except TimeoutError as exc:
         if ".dream.lock" in str(exc):
             return None
+        if not dry_run:
+            log_error(root, "dream", exc)
+        raise
+    except Exception as exc:
+        if not dry_run:
+            log_error(root, "dream", exc)
         raise
 
 
@@ -151,10 +172,14 @@ def _run(root, now, force, dry_run):
     tx.cold_archive()
     changes = {}
     # Only remove files in this snapshot after Git has committed the batch.
-    inbox = {p: p.read_bytes() for p in batch[:25]}
-    signals = extract_signals(
-        turn for raw in inbox.values() for turn in raw.decode()[:4000].split(TURN_BREAK)
-    )
+    inbox = {p: (_read_inbox_bytes(p), p.stat().st_mtime_ns) for p in batch[:25]}
+    try:
+        deletions = json.loads(tx.get(DELETIONS) or "{}")
+        if not isinstance(deletions, dict):
+            deletions = {}
+    except ValueError:
+        deletions = {}
+    signals = extract_signals(inbox_turns(inbox, deletions))
     for name, group in route_signals(signals, tx).items():
         first = group[0]
         topic = (
@@ -184,7 +209,7 @@ def _run(root, now, force, dry_run):
         )
     with Store(root, now.date()).transaction(None):
         if snapshot(root) != original or any(
-            p.read_bytes() != raw for p, raw in inbox.items()
+            _read_inbox_bytes(p) != raw for p, (raw, _) in inbox.items()
         ):
             raise RuntimeError(
                 "Memory changed during Dream. Retry with the original inbox."

@@ -1,4 +1,6 @@
+import json
 import re
+import time
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -8,6 +10,8 @@ from uuid import uuid4
 
 from . import git_ops
 from .config import (
+    DELETIONS,
+    ERROR_LOG,
     INDEX_BYTES,
     INDEX_LINES,
     MAX_FILE_LINES,
@@ -26,11 +30,13 @@ from .parser import (
     render,
     verify_pins,
 )
+from .preferences import preference_key
+from .redactor import has_secret
 
 NAME = re.compile(r"(profile|feedback|workflow|reference)_[a-z0-9][a-z0-9_-]{0,99}\.md")
 INDEX = "MEMORY.md"
 NOTICE = ".dream_notices.md"
-IGNORE = ".store.lock\n.dream.lock\n.inbox/\n.tmp-*\n"
+IGNORE = f".store.lock\n.dream.lock\n{ERROR_LOG}\n.inbox/\n.tmp-*\n"
 
 
 def validate(name, kind=None):
@@ -187,18 +193,29 @@ class Changes:
             raise PinnedIntegrityError(f"{name} is pinned. Edit manually.")
         if line_count(topic) > MAX_FILE_LINES:
             evicted = []
+            # A restore must keep the entire requested selection, including
+            # entries that merge() gave fresh IDs to avoid collisions.
+            candidates = topic.entries
+            if restoring:
+                candidates = previous.entries if previous else {}
             for entry in sorted(
-                topic.entries.values(), key=lambda e: (e.updated, e.created)
+                candidates.values(), key=lambda e: (e.updated, e.created)
             ):
                 if line_count(topic) <= TARGET_LINES:
                     break
                 topic.blocks.remove(entry)
                 evicted.append(entry)
-            if line_count(topic) > TARGET_LINES:
+            remaining = line_count(topic)
+            if restoring and remaining > MAX_FILE_LINES:
+                raise CapacityError(
+                    f"Cannot restore {name} within {MAX_FILE_LINES} lines. "
+                    "Restore fewer entries or shorten the content manually."
+                )
+            if remaining > TARGET_LINES and not restoring:
                 self.notice(
                     f"{name} pinned/manual content exceeds 85 lines. Review manually."
                 )
-            if line_count(topic) > MAX_FILE_LINES:
+            if remaining > MAX_FILE_LINES:
                 raise CapacityError(
                     f"{name} cannot fit within 100 lines. Review manually."
                 )
@@ -296,6 +313,8 @@ class Store:
             try:
                 yield changes
             except CapacityError:
+                if NOTICE not in changes.files:
+                    raise
                 changes.files = {NOTICE: changes.files[NOTICE]}
                 changes.catalog = Changes(self.root, self.today).catalog
                 changes.flush("notice: capacity exceeded")
@@ -324,6 +343,15 @@ class Store:
         self, filename, type, description, entry_content, entry_id=None, tags=None
     ):
         validate(filename, type)
+        description = " ".join(description.split())
+        if not description:
+            raise ValueError("Description must be non-empty")
+        if has_secret(entry_content) or has_secret(description):
+            raise ValueError("Refusing to store secrets or credentials in user memory")
+        if tags is not None:
+            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                raise ValueError("tags must be a list of strings")
+            tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
         content = annotate(entry_content, self.today)
         with self.transaction(f"save: {filename}") as tx:
             tx.check_slot(filename)
@@ -339,6 +367,9 @@ class Store:
                 topic.blocks[topic.blocks.index(old)] = replace(
                     old, content=content, updated=self.today, raw=""
                 )
+                old_key = preference_key(old.content)
+                if old_key and old_key != preference_key(content):
+                    _record_deleted_keys(tx, {old_key})
             else:
                 entry_id = new_id()
                 add_block(topic, Entry(entry_id, self.today, self.today, content))
@@ -356,11 +387,18 @@ class Store:
             if topic.meta.pinned or (not entry_id and topic.pins):
                 raise PinnedIntegrityError("Pinned content. Edit manually.")
             if entry_id:
-                topic.blocks.remove(mutable(topic, entry_id))
+                entry = mutable(topic, entry_id)
+                removed = [entry]
+                topic.blocks.remove(entry)
                 topic.meta.updated = self.today
                 tx.put(filename, topic)
             else:
+                removed = topic.entries.values()
                 tx.archive(filename, topic)
+            # Commit the cutoff with the deletion, never the original utterance.
+            keys = {key for entry in removed if (key := preference_key(entry.content))}
+            if keys:
+                _record_deleted_keys(tx, keys)
         return filename
 
     def run_cold_archive(self):
@@ -379,10 +417,19 @@ class Store:
                     text = raw.casefold()
                     if all(w in text for w in words):
                         pos = text.index(words[0])
+                        desc = ""
+                        if not archive and name in tx.catalog:
+                            desc = tx.catalog[name].description
+                        else:
+                            try:
+                                desc = parse_header(raw)[0].description
+                            except ValueError:
+                                desc = ""
                         results.append(
                             {
                                 "filename": name,
                                 "source": "archive" if archive else "active",
+                                "description": desc,
                                 "snippet": raw[max(0, pos - 60) : pos + 120],
                             }
                         )
@@ -416,6 +463,17 @@ class Store:
             topic.meta.updated = topic.meta.last_used = self.today
             tx.put(filename, topic, restoring=True)
         return filename
+
+
+def _record_deleted_keys(tx, keys):
+    try:
+        cutoffs = json.loads(tx.get(DELETIONS) or "{}")
+        if not isinstance(cutoffs, dict):
+            cutoffs = {}
+    except ValueError:
+        cutoffs = {}
+    cutoffs.update(dict.fromkeys(keys, time.time_ns()))
+    tx.files[DELETIONS] = json.dumps(cutoffs, indent=2) + "\n"
 
 
 def mutable(topic, ident):

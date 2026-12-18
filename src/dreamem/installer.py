@@ -47,6 +47,48 @@ def is_original_codex_hooks(path, content):
     return path.read_bytes() == (json.dumps(expected, indent=2) + "\n").encode()
 
 
+def is_original_opencode_index(path, content):
+    # Only upgrade the exact unmodified previous OpenCode plugin template.
+    old_block = """    await ctx.session.hook("prompt", (event) => {
+      const messages = pending.get(event.sessionID) ?? []
+      messages.push(event.prompt.text)
+      pending.set(event.sessionID, messages)
+    })
+    await ctx.session.hook("context", async (event) => {
+      const text = contexts.get(event.sessionID) ?? await hook("session-start")
+      contexts.set(event.sessionID, text)
+      if (text) event.system.push({ type: "text", text })
+    })
+    await ctx.session.hook("compaction", async (event) => {
+      const text = await hook("pre-compact")
+      contexts.set(event.sessionID, text)
+      if (text) event.system.push({ type: "text", text })
+    })"""
+    new_block = """    await ctx.session.hook("prompt", (event) => {
+      const text = event.prompt?.text
+      if (!text) return
+      const messages = pending.get(event.sessionID) ?? []
+      messages.push(text)
+      pending.set(event.sessionID, messages)
+    })
+    await ctx.session.hook("context", async (event) => {
+      const text = contexts.get(event.sessionID) ?? await hook("session-start")
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
+    })
+    await ctx.session.hook("compaction", async (event) => {
+      const text = await hook("pre-compact")
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
+    })"""
+    expected = content.decode().replace(new_block, old_block, 1).encode()
+    return expected != content and path.read_bytes() == expected
+
+
 def install(client, remove=False):
     if client not in (*PATHS, "all"):
         raise ValueError("Choose all, claude, codex, antigravity or opencode")
@@ -81,6 +123,10 @@ def install(client, remove=False):
                     key == "codex"
                     and path.name == "hooks.json"
                     and is_original_codex_hooks(path, content)
+                ) or (
+                    key == "opencode"
+                    and path.name == "index.ts"
+                    and is_original_opencode_index(path, content)
                 ):
                     upgrades.add(path)
                 else:

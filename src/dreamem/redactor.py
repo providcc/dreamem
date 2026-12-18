@@ -5,10 +5,12 @@ PRIVATE = re.compile(
     re.DOTALL,
 )
 TOKEN = re.compile(
-    r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA)[\w./+=-]{4,}|\bBearer\s+[^\s,;\"']+"
+    r"(?i)\b(?:sk-|lin_(?:api|oauth)_|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza)[\w./+=-]{4,}"
+    r"|\bBearer\s+[^\s,;\"']+"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 ASSIGNMENT = re.compile(
-    r"""(?i)\b(?:[\w-]*(?:api[_-]?key|password|secret|access[_-]?token))["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
+    r"""(?i)\b(?:[\w-]*(?:api[_-]?key|password|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key))["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
 )
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 
@@ -31,3 +33,7 @@ def redact(text: str) -> str:
             out.append(line)
     out.extend(["[code block omitted]"] if len(block) > 11 else block)
     return "\n".join(out).strip()
+
+
+def has_secret(text: str) -> bool:
+    return bool(PRIVATE.search(text) or TOKEN.search(text) or ASSIGNMENT.search(text))

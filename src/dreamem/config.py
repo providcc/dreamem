@@ -9,6 +9,8 @@ TARGET_LINES = 85
 INDEX_BYTES = 12 * 1024
 INDEX_LINES = 100
 TURN_BREAK = "\n\n<!-- dreamem:next-turn -->\n\n"
+DELETIONS = ".dream.deletions.json"
+ERROR_LOG = ".dream.error.log"
 
 
 def memory_dir() -> Path:

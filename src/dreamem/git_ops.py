@@ -37,7 +37,13 @@ def commit(root: Path, names: list[str], message: str):
         if git(root, "diff", "--cached", "--name-only", "--", *names):
             git(root, "commit", "--only", "-qm", message, "--", *names)
     except subprocess.CalledProcessError as error:
-        git(root, "reset", "-q", "--", *names)
+        try:
+            git(root, "reset", "-q", "--", *names)
+        except subprocess.CalledProcessError:
+            try:
+                git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--", *names)
+            except subprocess.CalledProcessError:
+                pass
         raise RuntimeError(
             "Memory Git commit failed. Check the local repository."
         ) from error

@@ -23,19 +23,25 @@ export default Plugin.define({
     const pending = new Map<string, string[]>()
     const contexts = new Map<string, string>()
     await ctx.session.hook("prompt", (event) => {
+      const text = event.prompt?.text
+      if (!text) return
       const messages = pending.get(event.sessionID) ?? []
-      messages.push(event.prompt.text)
+      messages.push(text)
       pending.set(event.sessionID, messages)
     })
     await ctx.session.hook("context", async (event) => {
       const text = contexts.get(event.sessionID) ?? await hook("session-start")
-      contexts.set(event.sessionID, text)
-      if (text) event.system.push({ type: "text", text })
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
     })
     await ctx.session.hook("compaction", async (event) => {
       const text = await hook("pre-compact")
-      contexts.set(event.sessionID, text)
-      if (text) event.system.push({ type: "text", text })
+      if (text) {
+        contexts.set(event.sessionID, text)
+        event.system.push({ type: "text", text })
+      }
     })
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {

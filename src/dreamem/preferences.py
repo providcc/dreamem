@@ -1,6 +1,7 @@
 """Offline fallback for explicit response preferences missed by the host agent."""
 
 import re
+from hashlib import sha256
 
 from .models import Patch, Signal
 
@@ -16,8 +17,8 @@ _RULES = {
         "默认用英文回复。": r"(?:用|使用)?英(?:文|语)(?:回复|回答|交流)|(?:reply|respond|answer) in english",
     },
     "length": {
-        "默认简短回复。": r"(?:回答|回复)(?:保持|尽量)?(?:简洁|简短)|(?:short|concise) (?:answers|replies)|be concise",
-        "默认详细回复。": r"(?:回答|回复)(?:尽量)?详细|detailed (?:answers|replies)",
+        "默认简短回复。": r"简短回复|(?:回答|回复)(?:保持|尽量)?(?:简洁|简短)|(?:short|concise) (?:answers|replies)|be concise",
+        "默认详细回复。": r"详细回复|(?:回答|回复)(?:尽量)?详细|detailed (?:answers|replies)",
     },
 }
 
@@ -34,6 +35,19 @@ def preference(text, *, require_intent=True):
             if re.fullmatch(pattern, value, re.IGNORECASE):
                 return canonical
     return None
+
+
+def preference_key(text):
+    """Match only preferences that offline extraction can recreate."""
+    canonical = preference(text, require_intent=False)
+    return sha256(canonical.encode()).hexdigest() if canonical else None
+
+
+def is_deleted_turn(text, recorded_ns, deletions):
+    if not deletions:
+        return False
+    cutoff = deletions.get(preference_key(text))
+    return cutoff is not None and recorded_ns <= cutoff
 
 
 def extract_signals(sessions):

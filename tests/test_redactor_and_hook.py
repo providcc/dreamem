@@ -2,11 +2,13 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from dreamem import hook
+from dreamem.file_io import lock
 from dreamem.redactor import redact
 from dreamem.store import Store
 
@@ -46,7 +48,8 @@ def test_gate(tmp_path, monkeypatch):
         hook.deliver(root, "yes", NOW, "claude")
     assert not calls
     assert json.loads((root / hook.STATE).read_text())["sessions_since_dream"] == 4
-    hook.deliver(root, "yes", NOW, "claude")
+    with lock(root / ".store.lock"):
+        hook.deliver(root, "yes", NOW, "claude")
     assert len(calls) == 1 and calls[0][1]["start_new_session"]
     (root / hook.STATE).write_text(json.dumps({"last_dream_at": NOW.isoformat()}))
     hook.deliver(root, "yes", NOW + timedelta(hours=23), "claude")
@@ -89,3 +92,77 @@ def test_clients(tmp_path):
     )
     assert not result.stderr
     assert next((tmp_path / "memory/.inbox").glob("*.md")).read_text() == "[REDACTED]"
+
+
+def test_session_end_delivers_while_store_is_locked(tmp_path):
+    root = tmp_path / "memory"
+    Store().init()
+    with lock(root / ".store.lock"), ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(
+            pool.map(
+                lambda text: invoke(
+                    "session-end", json.dumps({"role": "user", "content": text})
+                ),
+                ["one", "two", "three"],
+            )
+        )
+    assert all(r.returncode == 0 and not r.stderr for r in results)
+    assert sorted(p.read_text() for p in (root / ".inbox").glob("*.md")) == [
+        "one",
+        "three",
+        "two",
+    ]
+
+
+def test_transcript_replay_observes_deletion_before_deduplicating(tmp_path):
+    st = Store()
+    name = "feedback_style.md"
+    ident = st.save(name, "feedback", "style", "默认简短回复。")["entry_id"]
+    st.delete(name, ident)
+    path = tmp_path / ".codex/sessions/log.jsonl"
+    path.parent.mkdir(parents=True)
+    payload = {"transcript_path": str(path)}
+    now = datetime.now(UTC)
+    row = {"payload": {"type": "user_message", "message": "I prefer short answers"}}
+    earlier = dict(row, timestamp=(now - timedelta(days=1)).isoformat())
+    later = dict(row, timestamp=(now + timedelta(days=1)).isoformat())
+    other = {"role": "user", "content": "Always reply in English"}
+    path.write_text("".join(json.dumps(r) + "\n" for r in [row, earlier, other]))
+    assert hook.collect(payload, "codex") == other["content"]
+    with path.open("a") as f:
+        f.write(json.dumps(later) + "\n")
+    assert "I prefer short answers" in hook.collect(payload, "codex")
+
+
+def test_clean_per_turn_redaction_and_newest_turn_preservation():
+    # An unclosed code fence in turn 1 must not swallow turn 2.
+    unclosed = "```py\n" + "x\n" * 12
+    cleaned = hook.clean([unclosed, "以后请用中文回复"])
+    assert "[code block omitted]" in cleaned
+    assert "以后请用中文回复" in cleaned
+
+    # When total length exceeds 4000 chars across turns, keep newest turns intact.
+    older = "old-" + "a" * 2800
+    newer = "new-" + "b" * 2000
+    packed = hook.clean([older, newer])
+    assert newer in packed
+    assert older not in packed
+    assert len(packed) <= 4000
+
+
+def test_transcript_antigravity_cli_root_and_due_backlog(tmp_path):
+    cli_path = tmp_path / ".gemini/antigravity-cli/brain/s1/session.jsonl"
+    cli_path.parent.mkdir(parents=True)
+    cli_path.write_text('{"role":"user","content":"from agy cli"}\n')
+    assert hook.collect({"transcript_path": str(cli_path)}, "antigravity") == "from agy cli"
+
+    root = tmp_path / "memory"
+    root.mkdir()
+    (root / hook.STATE).write_text(json.dumps({"last_dream_at": NOW.isoformat()}))
+    assert not hook.due(root, NOW + timedelta(minutes=5), 50)
+    assert hook.due(root, NOW + timedelta(minutes=10), 50)
+    # Naive/aware mix should not crash
+    (root / hook.STATE).write_text(
+        json.dumps({"last_dream_at": NOW.replace(tzinfo=None).isoformat()})
+    )
+    assert hook.due(root, NOW + timedelta(hours=24), 5)

@@ -41,11 +41,39 @@ def app():
         main([event, "--client", client])
 
     @cli.command()
-    def dream(force: bool = False, dry_run: bool = False):
+    def dream(force: bool = False, dry_run: bool = False, drain: bool = False):
         """Consolidate explicit preferences and archive cold topics locally."""
         from .dream import dream as process
 
-        report = process(force=force, dry_run=dry_run)
+        if not drain or dry_run:
+            report = process(force=force, dry_run=dry_run)
+        else:
+            report = None
+            batches = 0
+            merged_changes: dict[str, list[str]] = {}
+            merged_files: set[str] = set()
+            archived = 0
+            consumed = 0
+            for i in range(20):
+                step = process(force=force or (i > 0), dry_run=False)
+                if step is None:
+                    break
+                batches += 1
+                archived += step["archived"]
+                consumed += step["consumed"]
+                merged_files.update(step["files"])
+                for fname, reasons in step["changes"].items():
+                    merged_changes.setdefault(fname, []).extend(reasons)
+                if step["consumed"] < 25:
+                    break
+            if batches:
+                report = {
+                    "archived": archived,
+                    "changes": merged_changes,
+                    "consumed": consumed,
+                    "files": sorted(merged_files),
+                    "batches": batches,
+                }
         if report is not None:
             typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
         elif dry_run:
@@ -68,27 +96,37 @@ def app():
     @cli.command()
     def status():
         """Report location, counts and last Dream result."""
+        from .config import ERROR_LOG
         from .hook import STATE
         from .store import safe_path
 
         store = Store()
         root = store.root
         tx = Changes(root, store.today)
-        state = json.loads(tx.get(STATE) or "{}")
-        typer.echo(
-            json.dumps(
-                {
-                    "root": str(root),
-                    "active": len(tx.catalog),
-                    "archive": len(tx.names(True)),
-                    "inbox": len(list(safe_path(root, ".inbox").glob("*.md"))),
-                    "last_dream_at": state.get("last_dream_at"),
-                    "last_result": state.get("last_result"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        try:
+            state = json.loads(tx.get(STATE) or "{}")
+            if not isinstance(state, dict):
+                state = {}
+        except ValueError:
+            state = {}
+        payload = {
+            "root": str(root),
+            "active": len(tx.catalog),
+            "archive": len(tx.names(True)),
+            "inbox": len(list(safe_path(root, ".inbox").glob("*.md"))),
+            "last_dream_at": state.get("last_dream_at"),
+            "last_result": state.get("last_result"),
+        }
+        err_path = safe_path(root, ERROR_LOG)
+        if err_path.is_file() and not err_path.is_symlink():
+            lines = [
+                ln
+                for ln in err_path.read_text(errors="replace").splitlines()
+                if ln.strip()
+            ]
+            if lines:
+                payload["recent_errors"] = lines[-5:]
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
     @cli.command()
     def inspect(filename: str | None = typer.Argument(None), archive: bool = False):

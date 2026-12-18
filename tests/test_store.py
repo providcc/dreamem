@@ -134,3 +134,27 @@ def test_failed_commit_rolls_back(monkeypatch):
         store.delete(NAME)
     assert (store.root / NAME).read_bytes() == before
     assert not (store.root / "_archive" / NAME).exists()
+
+
+def test_save_validation_secrets_and_preference_update_cutoff():
+    import json
+
+    from dreamem.config import DELETIONS
+    from dreamem.preferences import preference_key
+
+    store = Store(today=DAY)
+    for bad in ("sk-1234567890abcdef", "lin_api_1234567890", "Bearer abc.def.ghi"):
+        with pytest.raises(ValueError, match="secrets"):
+            store.save(NAME, "feedback", "style", bad)
+    with pytest.raises(ValueError, match="Description"):
+        store.save(NAME, "feedback", "   ", "ok")
+
+    ident = store.save(NAME, "feedback", "style", "默认用中文回复。", tags=[" a ", "a", ""])[
+        "entry_id"
+    ]
+    assert parse((store.root / NAME).read_text()).meta.tags == ["a"]
+    store.save(NAME, "feedback", "style", "默认用英文回复。", ident)
+    cutoffs = json.loads((store.root / DELETIONS).read_text())
+    assert preference_key("默认用中文回复。") in cutoffs
+    results = store.search("英文")
+    assert results[0]["description"] == "style"

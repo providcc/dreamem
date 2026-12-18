@@ -4,10 +4,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from dreamem import dream as pipeline
+from dreamem import git_ops
+from dreamem.config import DELETIONS
 from dreamem.dream import dream, route_signals
 from dreamem.git_ops import git
+from dreamem.hook import STATE, clean, deliver
 from dreamem.models import Patch, Signal
 from dreamem.parser import parse, pin_hashes
+from dreamem.preferences import preference
 from dreamem.store import Changes, Store, lock, new_topic
 
 NOW = datetime(2026, 12, 14, tzinfo=UTC)
@@ -202,8 +206,6 @@ def test_host_saved_preference_is_not_duplicated():
 
 
 def test_multi_turn_and_quoted_examples():
-    from dreamem.hook import clean
-
     st = Store(today=DAY)
     st.init()
     text = clean(
@@ -213,3 +215,107 @@ def test_multi_turn_and_quoted_examples():
     dream(force=True, now=NOW)
     entries = parse((st.root / NAME).read_text()).entries
     assert [entry.content for entry in entries.values()] == ["默认用中文回复。"]
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    ["默认用中文回复。", "默认用英文回复。", "默认简短回复。", "默认详细回复。"],
+)
+def test_canonical_preference_roundtrip(canonical):
+    assert preference(canonical) == canonical
+    assert preference(canonical, require_intent=False) == canonical
+
+
+def test_length_preferences_deduplicate_and_detect_conflicts_across_batches():
+    st = Store(today=DAY)
+    st.init()
+    path = st.root / ".inbox/test.md"
+    for text in ["I prefer short answers", "以后回复简短", "I prefer detailed answers"]:
+        path.write_text(text)
+        dream(force=True, now=NOW)
+    entries = parse((st.root / NAME).read_text()).entries
+    assert [entry.content for entry in entries.values()] == ["默认简短回复。"]
+    assert "默认详细回复。" in (st.root / ".dream_notices.md").read_text()
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_delete_filters_pending_turns_but_allows_later_requests(whole):
+    st = Store(today=DAY)
+    ident = st.save(NAME, "feedback", "style", "用中文回复")["entry_id"]
+    inbox = st.root / ".inbox"
+    for i in range(26):
+        (inbox / f"{i:02}.md").write_text(
+            clean(["Always reply in Chinese", "I prefer short answers"])
+        )
+    st.delete(NAME, None if whole else ident)
+    preview = dream(force=True, dry_run=True, now=NOW)
+    assert dream(force=True, now=NOW) == preview
+    assert dream(force=True, now=NOW)["consumed"] == 1
+    path = st.root / NAME
+    assert [e.content for e in parse(path.read_text()).entries.values()] == [
+        "默认简短回复。"
+    ]
+    (inbox / "later.md").write_text("以后用中文回复")
+    dream(force=True, now=NOW)
+    assert "默认用中文回复。" in path.read_text()
+
+
+def test_failed_delete_rolls_back_preference_cutoff(monkeypatch):
+    st = Store(today=DAY)
+    ident = st.save(NAME, "feedback", "style", "默认详细回复。")["entry_id"]
+    before = (st.root / NAME).read_bytes()
+
+    def fail(*args):
+        raise RuntimeError("failed commit")
+
+    monkeypatch.setattr(git_ops, "commit", fail)
+    with pytest.raises(RuntimeError, match="failed commit"):
+        st.delete(NAME, ident)
+    assert (st.root / NAME).read_bytes() == before
+    assert not (st.root / DELETIONS).exists()
+
+
+def test_delivery_during_dream_commit_preserves_new_input_and_state(monkeypatch):
+    st = Store(today=DAY)
+    st.init()
+    inbox = st.root / ".inbox"
+    (inbox / "first.md").write_text("I prefer short answers")
+    commit = git_ops.commit
+
+    def arrive(root, names, message):
+        deliver(root, "later", NOW, "claude")
+        commit(root, names, message)
+
+    monkeypatch.setattr(git_ops, "commit", arrive)
+    report = dream(force=True, now=NOW)
+    assert [p.read_text() for p in inbox.glob("*.md")] == ["later"]
+    state = json.loads((st.root / STATE).read_text())
+    assert state["last_result"] == report
+    assert state["last_dream_at"] == NOW.isoformat()
+
+
+def test_dream_handles_invalid_utf8_and_logs_failures(monkeypatch):
+    from dreamem.config import ERROR_LOG, TURN_BREAK
+
+    st = Store(today=DAY)
+    st.init()
+    (st.root / ".inbox/bad.md").write_bytes(
+        ("以后请用中文回复" + TURN_BREAK).encode() + b"\xff\xfe"
+    )
+    report = dream(force=True, now=NOW)
+    assert report["consumed"] == 1
+    assert "默认用中文回复。" in (st.root / NAME).read_text()
+
+    def boom(*args):
+        raise RuntimeError("boom sk-secret12345678")
+
+    (st.root / ".inbox/next.md").write_text("I prefer short answers")
+    monkeypatch.setattr(pipeline, "plan_patches", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        dream(force=True, dry_run=True, now=NOW)
+    assert not (st.root / ERROR_LOG).exists()
+    with pytest.raises(RuntimeError, match="boom"):
+        dream(force=True, dry_run=False, now=NOW)
+    err = (st.root / ERROR_LOG).read_text()
+    assert "RuntimeError: boom [REDACTED]" in err
+    assert "sk-secret12345678" not in err
