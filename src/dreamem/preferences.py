@@ -74,7 +74,9 @@ def extract_signals(sessions):
 def plan_patches(topic, signals):
     """Leave contradictions and protected text for review, never guess a replacement."""
     existing = {
-        preference(e.content, require_intent=False) for e in topic.entries.values()
+        preference(e.content, require_intent=False)
+        for e in topic.entries.values()
+        if not e.scope and not e.exceptions
     }
     sources = {s.content: s.evidence for s in signals}
     requested = set(sources) - existing
@@ -94,6 +96,7 @@ def plan_patches(topic, signals):
                     reason="explicit preference",
                     basis="user",
                     evidence=sources[value],
+                    sources=next(s.sources for s in signals if s.content == value),
                 )
             )
     note = "Review preferences: " + " ".join(conflicts) if conflicts else None

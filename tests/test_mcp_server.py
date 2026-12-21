@@ -35,6 +35,33 @@ def test_real_stdio(tmp_path):
                 assert not result.isError, result.content
                 return str(result.content)
 
+            proposal = {
+                "filename": "workflow_reports.md",
+                "description": "reports",
+                "type": "workflow",
+                "entry_content": "默认导出格式为 CSV。",
+                "scope": "财务",
+                "exceptions": "旧账",
+                "basis": "user",
+            }
+            await call("save", **proposal)
+            compared = await call(
+                "save",
+                **(
+                    proposal
+                    | {"entry_content": "默认导出格式为 XLSX。", "preview": True}
+                ),
+            )
+            assert "compare_values" in compared and "proposal" in compared
+            assert "XLSX" not in await call("search", keyword="导出")
+            loose = await session.call_tool(
+                "umem_search",
+                {"keyword": "输出 文件类型", "mode": "related", "max_bytes": 4096},
+            )
+            first = loose.structuredContent["result"][0]
+            assert first["match"] == "related" and first["exceptions"] == "旧账"
+            assert "guidance" in await call("list", focus="导出", guide=True)
+
             name = "profile_tools.md"
             await call(
                 "save",

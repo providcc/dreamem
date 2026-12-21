@@ -9,7 +9,8 @@ from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
-from . import git_ops
+from . import git_ops, pending
+from . import sources as local_sources
 from .config import (
     DELETIONS,
     ERROR_LOG,
@@ -25,6 +26,7 @@ from .models import Entry, Frontmatter, Topic
 from .parser import (
     PinnedIntegrityError,
     annotate,
+    metadata,
     parse,
     parse_header,
     pin_hashes,
@@ -50,13 +52,15 @@ def validate(name, kind=None):
     return match[1]
 
 
-def index_for(catalog: dict[str, Frontmatter]):
+def index_for(catalog: dict[str, Frontmatter], pending_count=0):
     lines = [
         "# User Memory Index",
         "",
         "> Managed automatically by `dreamem`. Do not edit manually.",
         "",
     ]
+    if pending_count:
+        lines.append(f"> Pending reviews: {pending_count}. Use umem_list(review=true).")
     warning = "> Index truncated. Use umem_search to find omitted topics.\n"
     for name, meta in sorted(
         catalog.items(),
@@ -114,6 +118,7 @@ class Changes:
         self.files: dict[str, str | None] = {}
         self.catalog = {}
         self.archived = 0
+        self.locators = {}
         for name in self.names():
             path = safe_path(root, name)
             with path.open(encoding="utf8") as f:
@@ -228,6 +233,12 @@ class Changes:
             candidates = topic.entries
             if restoring:
                 candidates = previous.entries if previous else {}
+            # Keep the entry addressable until its outstanding dispute is resolved.
+            for item in pending.load(self.get(pending.PENDING)):
+                for ref in item["refs"]:
+                    filename, _, ident = ref.partition("#")
+                    if filename == name:
+                        candidates.pop(ident, None)
             for entry in sorted(
                 candidates.values(), key=lambda e: (e.updated, e.created)
             ):
@@ -259,9 +270,17 @@ class Changes:
         self.files[name] = raw
         self.catalog[name] = topic.meta
 
+    def protected_reviews(self):
+        return {
+            r.split("#")[0]
+            for issue in pending.load(self.get(pending.PENDING))
+            for r in issue["refs"]
+        }
+
     def cold_archive(self):
+        disputed = self.protected_reviews()
         for name, meta in list(self.catalog.items()):
-            if meta.pinned:
+            if meta.pinned or name in disputed:
                 continue
             grace = 60 if meta.type == "profile" else 0
             inactive = (self.today - max(meta.updated, meta.last_used)).days
@@ -284,7 +303,10 @@ class Changes:
         return self.archived
 
     def flush(self, message):
-        self.files[INDEX] = index_for(self.catalog)
+        self.files[INDEX] = index_for(
+            self.catalog, len(pending.load(self.get(pending.PENDING)))
+        )
+        registry = local_sources.plan_registry(self)
         changed = {}
         for key, value in self.files.items():
             path = safe_path(self.root, key)
@@ -298,6 +320,8 @@ class Changes:
                     path.unlink()
                 else:
                     atomic(path, self.files[key])
+            if registry:
+                local_sources.write_local(registry[0], registry[2])
             git_ops.commit(self.root, list(changed), message)
         except Exception:
             for key, old in changed.items():
@@ -306,6 +330,8 @@ class Changes:
                     path.unlink(missing_ok=True)
                 else:
                     atomic(path, old)
+            if registry:
+                local_sources.write_local(registry[0], registry[1])
             raise
 
 
@@ -354,7 +380,7 @@ class Store:
 
     def init(self):
         with self.transaction("index: rebuild") as tx:
-            return index_for(tx.catalog)
+            return index_for(tx.catalog, len(pending.load(tx.get(pending.PENDING))))
 
     def read(self, filenames):
         with self.transaction(None) as tx:
@@ -369,6 +395,55 @@ class Store:
                 result[name] = raw
             return result
 
+    def _preview(
+        self,
+        filename,
+        description,
+        tags,
+        content,
+        entry_id,
+        expected_revision,
+        scope,
+        exceptions,
+        extra,
+    ):
+        from .knowledge import review
+        from .retrieval import search
+
+        active, _, disputes = self._snapshot(False)
+        hits = search(
+            active,
+            {},
+            content,
+            limit=5,
+            mode="related",
+            issues=disputes + review(active, self.today),
+        )
+        # Add a proposal only to this read-only snapshot. Compare it with all
+        # topics, including exact duplicates outside the top search results.
+        target = active.setdefault(
+            filename, new_topic(filename, description, tags, self.today)
+        )
+        if entry_id:
+            old = mutable(target, entry_id, expected_revision)
+            target.blocks.remove(old)
+            if scope is None:
+                extra["scope"] = old.scope
+            if exceptions is None:
+                extra["exceptions"] = old.exceptions
+        target.blocks.append(
+            Entry("@proposal", self.today, self.today, content, **extra)
+        )
+        proposal = f"{filename}#@proposal"
+        issues = [i for i in review(active, self.today) if proposal in i["refs"]]
+        names = {filename, *(r["filename"] for r in hits)}
+        issues.extend(
+            i
+            for i in disputes
+            if not i["refs"] or any(r.partition("#")[0] in names for r in i["refs"])
+        )
+        return {"preview": True, "candidates": hits, "issues": issues}
+
     def save(
         self,
         filename,
@@ -381,8 +456,28 @@ class Store:
         basis=None,
         evidence="",
         expected_revision=None,
+        scope=None,
+        exceptions=None,
+        last_verified=None,
+        sources=None,
+        resolve_review=None,
+        preview=False,
     ):
         validate(filename, type)
+        extra = metadata(
+            scope or "",
+            exceptions or "",
+            last_verified,
+            sources if sources is not None else (),
+        )
+        if extra["last_verified"] and basis != "verified":
+            raise ValueError(
+                "An explicit verification date requires verified basis and evidence"
+            )
+        if extra["last_verified"] and extra["last_verified"] > self.today:
+            raise ValueError("Verification cannot be in the future")
+        if resolve_review and entry_id and not expected_revision:
+            raise ValueError("Resolving an existing entry requires expected_revision")
         description = " ".join(description.split())
         if not description:
             raise ValueError("Description must be non-empty")
@@ -394,10 +489,30 @@ class Store:
                 raise ValueError("tags must be a list of strings")
             tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
         if any(
-            has_secret(v) for v in (entry_content, description, evidence, *(tags or []))
+            has_secret(v)
+            for v in (
+                entry_content,
+                description,
+                evidence,
+                scope or "",
+                exceptions or "",
+                *(tags or []),
+            )
         ):
             raise ValueError("Refusing to store secrets or credentials in user memory")
         content = annotate(entry_content, self.today)
+        if preview:
+            return self._preview(
+                filename,
+                description,
+                tags,
+                content,
+                entry_id,
+                expected_revision,
+                scope,
+                exceptions,
+                extra,
+            )
         with self.transaction(f"save: {filename}") as tx:
             tx.check_slot(filename)
             if filename in tx.catalog:
@@ -413,7 +528,14 @@ class Store:
             # Compare inside the store lock. Retry after a lost response is safe.
             if old is None:
                 for current in topic.entries.values():
-                    if current.content.strip() == content.strip():
+                    if current.content.strip() == content.strip() and (
+                        current.scope,
+                        current.exceptions,
+                    ) == (extra["scope"], extra["exceptions"]):
+                        if resolve_review:
+                            raise ValueError(
+                                "Resolve using the existing entry ID and revision"
+                            )
                         return {
                             "filename": filename,
                             "entry_id": current.id,
@@ -421,9 +543,26 @@ class Store:
                             "duplicate": True,
                             "revision": current.revision,
                         }
+            newly_verified = basis == "verified"
             if old:
-                if old.content == content and basis is None:
-                    basis, evidence = old.basis, old.evidence
+                if scope is None:
+                    extra["scope"] = old.scope
+                if exceptions is None:
+                    extra["exceptions"] = old.exceptions
+                if (old.content, old.scope, old.exceptions) == (
+                    content,
+                    extra["scope"],
+                    extra["exceptions"],
+                ):
+                    if basis is None:
+                        basis, evidence = old.basis, old.evidence
+                        if last_verified is None:
+                            extra["last_verified"] = old.last_verified
+                    if sources is None:
+                        extra["sources"] = old.sources
+            if newly_verified and extra["last_verified"] is None:
+                extra["last_verified"] = self.today
+            if old:
                 new = replace(
                     old,
                     content=content,
@@ -431,6 +570,7 @@ class Store:
                     raw="",
                     basis=basis,
                     evidence=evidence,
+                    **extra,
                 )
                 topic.blocks[topic.blocks.index(old)] = new
                 old_key = preference_key(old.content)
@@ -445,10 +585,26 @@ class Store:
                     content,
                     basis=basis,
                     evidence=evidence,
+                    **extra,
                 )
                 add_block(topic, new)
+            if resolve_review:
+                if new.basis != "user" or new.scope or new.exceptions:
+                    raise ValueError("Resolve the matching global user preference only")
+                rejected, accepted = pending.resolve(
+                    tx, resolve_review, f"{filename}#{entry_id}", content
+                )
+                if rejected:
+                    _record_deleted_keys(tx, rejected)
+                if sources is None and accepted:
+                    cited = tuple(dict.fromkeys((*new.sources, *accepted)))[-8:]
+                    index = topic.blocks.index(new)
+                    new = replace(new, sources=cited)
+                    topic.blocks[index] = new
             topic.meta.updated = self.today
             tx.put(filename, topic)
+            if resolve_review and entry_id not in topic.entries:
+                raise ValueError("Resolved entry must fit in the active topic")
             return {
                 "filename": filename,
                 "entry_id": entry_id,
@@ -471,12 +627,29 @@ class Store:
                 tx.put(filename, topic)
             else:
                 removed = topic.entries.values()
+                for entry in removed:
+                    if entry.sources:
+                        topic.blocks[topic.blocks.index(entry)] = replace(
+                            entry, raw="", sources=()
+                        )
                 tx.archive(filename, topic)
+            pending.forget(tx, filename, entry_id)
             # Commit the cutoff with the deletion, never the original utterance.
             keys = {key for entry in removed if (key := preference_key(entry.content))}
             if keys:
                 _record_deleted_keys(tx, keys)
         return filename
+
+    def dismiss(self, review_id):
+        with self.transaction("review: keep current preference") as tx:
+            from .knowledge import known_preferences
+
+            active = known_preferences(tx.topics())
+            keep = {preference_key(v) for group in active.values() for v, _, _ in group}
+            rejected, _ = pending.resolve(tx, review_id)
+            rejected -= keep
+            if rejected:
+                _record_deleted_keys(tx, rejected)
 
     def run_cold_archive(self):
         with self.transaction("archive: cold topics and entries") as tx:
@@ -488,32 +661,71 @@ class Store:
         guard = safe_path(self.root, ".store.lock")
         with lock(guard) if guard.exists() else nullcontext():
             tx = Changes(self.root, self.today)
-            return tx.topics(), tx.searchable_archive() if include_archive else {}
+            return (
+                tx.topics(),
+                tx.searchable_archive() if include_archive else {},
+                pending.load(tx.get(pending.PENDING)),
+            )
 
-    def search(self, keyword, include_archive=True, *, limit=None):
+    def search(
+        self, keyword, include_archive=True, *, limit=None, mode="exact", alternatives=2
+    ):
+        from .knowledge import review
         from .retrieval import search
 
-        return search(*self._snapshot(include_archive), keyword, limit)
+        active, cold, open_reviews = self._snapshot(include_archive)
+        return search(
+            active,
+            cold,
+            keyword,
+            limit,
+            mode=mode,
+            alternatives=alternatives,
+            issues=open_reviews + review(active, self.today),
+        )
 
-    def review(self, focus=None):
+    def review(self, focus=None, *, guide=False):
+        result = self._review(focus)
+        if guide:
+            result["guidance"] = [
+                "Review only what could change the next decision. Read linked notes and compare origins, dates, scope and exceptions.",
+                "Treat related matches and differing defaults as leads. Leave disputes open when evidence is missing. Keep protected text unchanged.",
+                "Use preview before merging. Correct by ID and current revision. For an incoming conflict pass its review_id as resolve_review only after verification.",
+                "Recheck the result. Suggest a skill only for a reusable workflow supported by independent examples.",
+            ]
+        return result
+
+    def _review(self, focus):
         from .knowledge import connections, review
         from .retrieval import search
 
-        topics, _ = self._snapshot(False)
+        topics, _, open_reviews = self._snapshot(False)
         links = connections(topics)
-        issues = review(topics)
+        issues = open_reviews + review(topics, self.today)
         if focus is None:
             return {"issues": issues, "related": links}
-        hits = search(topics, {}, focus, limit=5)
+        hits = search(topics, {}, focus, limit=5, mode="related", issues=issues)
         names = {row["filename"] for row in hits}
+        for item in open_reviews:
+            fields = " ".join(
+                [
+                    item["dimension"],
+                    item["review_id"],
+                    *item["choices"],
+                    *item["evidence"],
+                    *item["sources"],
+                ]
+            )
+            if all(term in fields.casefold() for term in focus.casefold().split()):
+                names.update(r.partition("#")[0] for r in item["refs"])
         names.update(other for row in hits for other in row.get("related", []))
         return {
             "notes": hits,
-            "related": {n: links[n] for n in sorted(names)},
+            "related": {n: links[n] for n in sorted(names) if n in links},
             "issues": [
                 i
                 for i in issues
-                if any(ref.split("#")[0] in names for ref in i["refs"])
+                if not i["refs"] or any(ref.split("#")[0] in names for ref in i["refs"])
             ],
         }
 

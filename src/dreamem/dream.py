@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 
+from . import pending as reviews
 from .config import DELETIONS, MAX_TOPIC_FILES, TURN_BREAK, memory_dir
 from .file_io import inbox_files, log_error, parse_cutoffs
 from .hook import STATE, due
@@ -14,10 +15,13 @@ from .preferences import (
     extract_signals,
     is_deleted_turn,
     plan_patches,
+    preference,
     preference_dimension,
     preference_key,
+    turn_ref,
 )
 from .redactor import redact
+from .sources import load_batch, local_file
 from .store import (
     NAME,
     Changes,
@@ -100,6 +104,7 @@ def apply_entry_patches(tx, name, topic, patches):
                     content,
                     basis=patch.basis,
                     evidence=patch.evidence,
+                    sources=patch.sources,
                 ),
             )
         elif patch.op in ("UPDATE", "RETIRE") and target in mutable:
@@ -112,9 +117,11 @@ def apply_entry_patches(tx, name, topic, patches):
                     old,
                     content=content,
                     updated=tx.today,
+                    last_verified=None,
                     raw="",
                     basis=patch.basis,
                     evidence=patch.evidence,
+                    sources=patch.sources,
                 )
         else:
             continue
@@ -126,16 +133,17 @@ def apply_entry_patches(tx, name, topic, patches):
     return reasons
 
 
-def _reaffirm(tx, name, block):
+def _reaffirm(tx, name, block, sources):
     """A repeated preference is still in use, even if it needs no correction."""
     meta = tx.catalog[name]
     if meta.pinned or (block is not None and not isinstance(block, Entry)):
         return
     topic = tx.topic(name)
-    if block is not None and block.updated < tx.today:
+    combined = tuple(dict.fromkeys((*block.sources, *sources)))[-8:] if block else ()
+    if block is not None and (block.updated < tx.today or block.sources != combined):
         entry = topic.entries[block.id]
         topic.blocks[topic.blocks.index(entry)] = replace(
-            entry, updated=tx.today, raw=""
+            entry, updated=tx.today, raw="", sources=combined
         )
     elif meta.last_used >= tx.today:
         return
@@ -143,7 +151,7 @@ def _reaffirm(tx, name, block):
     tx.put(name, topic)
 
 
-def reconcile(tx, signals, changes, issues):
+def reconcile(tx, signals, changes):
     """Only explicit user statements can supersede a single unprotected inference."""
     incoming = {}
     other = []
@@ -160,16 +168,20 @@ def reconcile(tx, signals, changes, issues):
     known = known_preferences(tx.topics())
     for dim, options in incoming.items():
         matches = known.get(dim, [])
-        if not matches and len(options) == 1:
+        disputed = any(
+            i["dimension"] == dim for i in reviews.load(tx.get(reviews.PENDING))
+        )
+        if not disputed and not matches and len(options) == 1:
             other.extend(options.values())
             continue
-        if len(options) == 1 and matches:
+        if not disputed and len(options) == 1 and matches:
             value = next(iter(options))
             previous, name, block = matches[0]
             if (
                 len(matches) == 1
                 and isinstance(block, Entry)
                 and block.basis == "inferred"
+                and not (block.scope or block.exceptions)
                 and not tx.catalog[name].pinned
             ):
                 topic = tx.topic(name)
@@ -180,6 +192,7 @@ def reconcile(tx, signals, changes, issues):
                     "explicit user correction",
                     basis="user",
                     evidence=options[value].evidence,
+                    sources=options[value].sources,
                 )
                 reasons = apply_entry_patches(tx, name, topic, [patch])
                 if previous != value:
@@ -188,17 +201,10 @@ def reconcile(tx, signals, changes, issues):
                 continue
             if all(old == value for old, _, _ in matches):
                 for _, topic_name, entry in matches:
-                    _reaffirm(tx, topic_name, entry)
+                    _reaffirm(tx, topic_name, entry, options[value].sources)
                 continue
         refs = [f"{n}#{b.id}" if b else n for _, n, b in matches]
-        issues.append(
-            {
-                "kind": "incoming_conflict",
-                "dimension": dim,
-                "refs": refs,
-                "evidence": [s.evidence for s in options.values()],
-            }
-        )
+        reviews.record(tx, dim, refs, options)
         tx.notice(
             f"Review {dim} preferences: {' '.join(sorted(options))} {' '.join(refs)}".strip()
         )
@@ -208,6 +214,7 @@ def reconcile(tx, signals, changes, issues):
 def snapshot(root):
     files = [
         safe_path(root, DELETIONS),
+        safe_path(root, reviews.PENDING),
         *root.glob("*.md"),
         *safe_path(root, "_archive").glob("*.md"),
     ]
@@ -269,9 +276,19 @@ def _run(root, now, force, dry_run):
     # Only remove files in this snapshot after Git has committed the batch.
     inbox = {p: (_read_inbox_bytes(p), p.stat().st_mtime_ns) for p in batch[:25]}
     deletions = parse_cutoffs(tx.get(DELETIONS))
-    signals = extract_signals(inbox_turns(inbox, deletions))
-    issues = []
-    pending = reconcile(tx, signals, changes, issues)
+    turns = list(inbox_turns(inbox, deletions))
+    signals = extract_signals(turns)
+    tx.locators = load_batch(root, inbox)
+    # Multiple languages and phrasings can yield the same normalized preference.
+    if tx.locators:
+        values = {turn_ref(t): preference(t) for t in turns}
+        for signal in signals:
+            signal.sources = tuple(
+                sid
+                for sid, loc in tx.locators.items()
+                if values.get(loc["ref"]) == signal.content
+            )[-8:]
+    pending = reconcile(tx, signals, changes)
     tx.cold_archive()
     for name, group in route_signals(pending, tx).items():
         first = group[0]
@@ -293,7 +310,7 @@ def _run(root, now, force, dry_run):
         "consumed": len(inbox),
         "files": sorted(tx.files),
     }
-    issues.extend(review(tx.topics()))
+    issues = reviews.load(tx.get(reviews.PENDING)) + review(tx.topics(), tx.today)
     if issues:
         report["review"] = {"count": len(issues), "items": issues[:10]}
     if dry_run:
@@ -319,4 +336,5 @@ def _run(root, now, force, dry_run):
         tx.flush(message)
         for path in inbox:
             path.unlink()
+            local_file(root, path.name + ".json").unlink(missing_ok=True)
     return report

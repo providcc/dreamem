@@ -103,6 +103,7 @@ def app():
         from .config import ERROR_LOG
         from .file_io import inbox_files
         from .hook import STATE
+        from .pending import PENDING, load
         from .store import safe_path
 
         store = Store()
@@ -119,6 +120,7 @@ def app():
             "active": len(tx.catalog),
             "archive": len(tx.names(True)),
             "inbox": len(inbox_files(root)),
+            "pending_reviews": len(load(tx.get(PENDING))),
             "last_dream_at": state.get("last_dream_at"),
             "last_result": state.get("last_result"),
         }
@@ -134,15 +136,30 @@ def app():
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
     @cli.command()
-    def search(keyword: str, limit: int = 5, archive: bool = True):
+    def search(
+        keyword: str,
+        limit: int = 5,
+        archive: bool = True,
+        mode: str = "exact",
+        alternatives: int = 2,
+    ):
         """Find relevant passages and their sources in the memory notes."""
-        results = Store().search(keyword, archive, limit=limit)
+        results = Store().search(
+            keyword, archive, limit=limit, mode=mode, alternatives=alternatives
+        )
         typer.echo(json.dumps(results, ensure_ascii=False, indent=2))
 
     @cli.command()
-    def review(focus: str | None = typer.Argument(None)):
+    def review(focus: str | None = typer.Argument(None), guide: bool = False):
         """Find contradictions, duplicates, hypotheses and broken links without writing."""
-        typer.echo(json.dumps(Store().review(focus), ensure_ascii=False, indent=2))
+        typer.echo(
+            json.dumps(Store().review(focus, guide=guide), ensure_ascii=False, indent=2)
+        )
+
+    @cli.command()
+    def dismiss(review_id: str):
+        """Keep current notes and close this exact incoming review after verification."""
+        Store().dismiss(review_id)
 
     @cli.command()
     def replay(
@@ -150,22 +167,37 @@ def app():
         client: str | None = None,
         transcript: str | None = None,
         limit: int = 5,
+        tools: bool = False,
+        cite: str | None = None,
+        expected_revision: str | None = None,
     ):
-        """Search pending turns or a single explicit client transcript locally."""
+        """Search locally. Use --tools for tool outputs, --cite filename#id to attach a unique source."""
         from .replay import replay as lookup
 
-        results = lookup(Store().root, keyword, client, transcript, limit)
+        results = lookup(
+            Store().root,
+            keyword,
+            client,
+            transcript,
+            limit,
+            tools=tools,
+            cite=cite,
+            expected_revision=expected_revision,
+        )
         typer.echo(json.dumps(results, ensure_ascii=False, indent=2))
 
     @cli.command()
     def inspect(filename: str | None = typer.Argument(None), archive: bool = False):
         """Inspect the index or a topic without incrementing hits."""
+        from . import pending
         from .store import index_for, render
 
         store = Store()
         tx = Changes(store.root, store.today)
         typer.echo(
-            render(tx.topic(filename, archive)) if filename else index_for(tx.catalog)
+            render(tx.topic(filename, archive))
+            if filename
+            else index_for(tx.catalog, len(pending.load(tx.get(pending.PENDING))))
         )
 
     try:

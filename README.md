@@ -20,17 +20,54 @@ Markdown files, local Git history and six MCP tools. No extra API key, model ser
 
 ```sh
 dreamem search "回复 中文" --limit 3
+dreamem search "输出 文件类型" --mode related --alternatives 2
+dreamem review --guide               # 给当前 Agent 的只读复核任务和检查建议
 dreamem review                       # 活跃主题的重复、冲突、推断和失效链接
 dreamem review "回复"                # 聚焦匹配主题及其近邻
 dreamem replay "回复"                # 尚未清理的收件箱，按新到旧查找
 dreamem dream --force --dry-run      # 预览整理，不写入
 ```
 
-- 检索忽略大小写，要求所有词都出现在同一主题。每个主题返回最佳片段，保留原文件名和来源。`passage` 表示同一条目、置顶块或手写段命中，`mixed` 表示命中分散，`topic` 只命中主题信息。遇到 `mixed` 时读原文核对。活跃主题排在冷归档前。CLI 默认返回 5 个结果。
+- 检索忽略大小写，要求所有词都出现在同一主题。每个主题返回最佳片段，保留原文件名和来源。其他命中用 `other_matches` 计数，`related_entries` 默认再给两段，用 `--alternatives 0` 可以只看数量，最大值为 5。`passage` 表示同一条目、置顶块或手写段命中，`mixed` 表示命中分散，`topic` 只命中主题信息。遇到 `mixed` 时读原文核对。活跃主题排在冷归档前。CLI 默认返回 5 个结果。
 - 在笔记里写 `[[workflow_tools]]` 或 `[工具](workflow_tools.md)` 建立关联。导航最多推荐三个活跃主题，链接优先于标签。关联只帮助查找。复核列出失效主题链接、重复内容、待验证条目及能明确识别的回复偏好冲突。
-- 新条目可带 `basis` 和一行不超过 240 字符的 `evidence`。`user` 表示用户明确表达，`verified` 需要填写简短的核验依据，`inferred` 表示推断。程序检查字段格式，依据真实性由记录者核实。旧笔记显示 `unknown`，不会自动补写可信度。条目正文更改时旧依据失效。
-- 修正前用 `umem_search` 找到条目，再把 `entry_id` 与返回的 `revision` 分别传入 `umem_save` 的 `entry_id` 和 `expected_revision`。若内容已变化，重新读取后再判断。删除单条也支持版本检查。旧客户端省略该字段时仍按原接口写入。同一主题重复追加相同正文会返回原 ID，修改依据时请显式更新原条目。
-- 本机可运行 `dreamem replay "关键词" --client codex --transcript "$FILE"` 回查明确指定的 JSONL。仅允许 Claude、Codex、Antigravity 各自的会话目录，沿用末尾 2 MB 和用户消息限制。也可用离线偏好附带的 `turn:…` 内容指纹匹配仍存在的原话。相同文本指纹相同，无法据此确定唯一会话。收件箱已清理且源记录不可用时无法恢复原话。回放结果只在本地命令行显示，使用时注意终端隐私。
+- 新条目可带 `basis` 和一行不超过 240 字符的 `evidence`。`user` 表示用户明确表达，`verified` 需要填写简短的核验依据，`inferred` 表示推断。程序检查字段格式，依据真实性由记录者核实。旧笔记显示 `unknown`，不会自动补写可信度。正文、适用范围或例外更改时，未重新提交的依据和来源失效。
+- 修正前用 `umem_search` 找到条目，再把 `entry_id` 与返回的 `revision` 分别传入 `umem_save` 的 `entry_id` 和 `expected_revision`。若内容已变化，重新读取后再判断。删除单条也支持版本检查。旧客户端省略该字段时仍按原接口写入。同一主题重复追加正文、范围和例外均相同的条目会返回原 ID，修改依据时请显式更新原条目。
+- 本机可运行 `dreamem replay "关键词" --client codex --transcript "$FILE"` 回查明确指定的 JSONL。仅允许 Claude、Codex、Antigravity 各自的会话目录，读取末尾 2 MB，默认只查用户发言。也可用离线偏好附带的 `turn:…` 内容指纹匹配仍存在的原话。相同文本指纹相同，无法据此确定唯一会话。收件箱已清理且源记录不可用时无法恢复原话。回放结果只在本地命令行显示，使用时注意终端隐私。
+
+### 从候选到纠正
+
+1. 优先用 `umem_search(keyword=...)` 精确查找。需要换说法时传 `mode="related"`，它增加中文相邻双字、英文词、少量中英文别名和 BM25 排序。检索在内存完成，无需维护索引服务。`match="related"` 仅为候选。使用前核对原文中的否定、范围、例外、日期及来源。
+2. 发现 `review_required` 时，调用 `umem_list(focus="关键词或 review_id", guide=true)`。聚焦复核会查找相关候选及邻近主题，检查同范围的不同默认值、重复、推断、失效链接和待核验条目。不同值可能都有适用场景。`compare_values` 是有限句式的比较提示，不会自动合并。失效链接附相近文件名建议，修正原文后导航即时重建。
+3. 写入前可在 `umem_save` 的正常参数上加 `preview=true`，查看跨主题候选和拟写入条目 `#@proposal` 与现有笔记之间的潜在问题。预览不写文件，不保留版本锁。当前 Agent 负责判断是否需要新增、纠正、补充例外或维持现状。没有足够依据时保留争议。
+4. 已确认的回复语言或详略与新发言冲突时，Dream 将规范化选项、条目引用和证据指纹写入 `.dream.review.json`。每个维度一项，后续批次仍可见。启动只显示通用复核提醒。`dreamem status` 的 `pending_reviews` 是当前数量，`last_result` 记录上批结果。旧版通知文件保留为历史，升级不会把历史通知全部重新打开。
+5. 确认更新时，用下例将修正和关闭争议放在同一笔提交中。条目版本或复核编号过期时应重新查证。修改受保护内容仍需人工操作。如果核实后保留现状，可以执行 `dreamem dismiss "$REVIEW_ID"`，拒绝的旧偏好也会受到重放截止时间保护。没有旧条目的同批冲突可在新增全局用户偏好时附相应编号。处理后再次复核。
+
+```python
+umem_save(
+    filename=hit["filename"], type="feedback", description=hit["description"],
+    entry_id=hit["entry_id"], expected_revision=hit["revision"],
+    entry_content="默认用英文回复。", basis="user",
+    resolve_review=issue["review_id"],
+)
+```
+
+**长期经验的使用条件**　`scope` 和 `exceptions` 各限单行 160 字。更新时省略会保留旧值，传空串清除。离线规则不会把有条件的偏好当成全局规则。`verified` 写入时默认使用当天作为 `last_verified`，历史核验请传实际日期 `YYYY-MM-DD`。工作流和参考资料超过或达到 90 天，其他类型达到 180 天，复核会提示重新核验，旧版缺日期时参考条目更新时间。时间只触发提示。具有至少三条不同来源引用的已确认工作流可触发 `consider_skill` 建议，Agent 还须核实来源是否独立和流程能否复用。系统不会自动创建或安装 Skill。
+
+### 在本机回查来源
+
+支持 `sources` 关联最多八个 `turn:` 指纹或 `src:` 引用。客户端提供获准目录内的 JSONL 时，Hook 会为离线规则可识别的明确偏好保留本机定位信息。相同的发言出现在不同文件或位置时可区分。只提供消息数组或最后一条输入的客户端无法自动生成文件定位。普通工作流的证据可通过下面的本机命令显式关联。
+
+```sh
+dreamem replay "核验" --client codex --transcript "$FILE"
+# 从上一步选定唯一的 src: 引用，并使用搜索得到的条目 ID 和版本
+dreamem replay "$SOURCE" --client codex --transcript "$FILE" \
+  --cite "workflow_tools.md#$ENTRY_ID" --expected-revision "$REVISION"
+dreamem replay "$SOURCE"
+```
+
+工具结果只能在本机显式添加 `--tools` 后查找、关联或回放。它仅提取支持的文本结果，仍执行脱敏，终端可能出现敏感内容。默认 Hook 不采集工具结果，MCP 不提供会话回放。手填引用不会自动注册文件或证明结论真实。
+
+定位表与临时定位文件位于 `~/.local/state/dreamem-sources/<目录指纹>/`，包含客户端、文件路径、事件位置、时间及指纹，不保存原文。Git 和共享笔记只接收不透明引用。请保持该状态目录本机私有。原文件移动、被改写、事件超出读取窗口、其他设备不存在定位表或来源被删除时，按引用回放返回 `unavailable`。重新查证后可用新引用替换。删除条目或显式归档主题会移除相应来源关联，最后一个引用消失后清理本机定位。自动冷归档仍保留来源。客户端原文件和旧 Git 提交不会随之擦除。
 
 ## 安装与试用
 
@@ -78,12 +115,14 @@ OpenCode V2 可运行 `opencode mcp add --global dreamem -- /absolute/path/to/dr
 
 | MCP 工具 | 用途 |
 | --- | --- |
-| `umem_list(review?, focus?)` | 默认读取活跃索引。传 review=true 只读复核，传 focus 聚焦主题 |
+| `umem_list(review?, focus?, guide?, max_bytes?)` | 默认读取活跃索引。传 review=true 只读复核，传 focus 聚焦主题 |
 | `umem_read(filenames)` | 读取全文并更新 hits 和 last_used，读取不产生提交 |
-| `umem_save(filename, type, description, entry_content, entry_id?, tags?, basis?, evidence?, expected_revision?)` | 追加或按 ID 更新，返回条目 ID、版本和归档状态 |
+| `umem_save(filename, type, description, entry_content, entry_id?, tags?, basis?, evidence?, expected_revision?, scope?, exceptions?, last_verified?, sources?, preview?, resolve_review?)` | 追加或按 ID 更新，返回条目 ID、版本和归档状态 |
 | `umem_delete(filename, entry_id?, expected_revision?)` | 删除可变条目，省略 ID 时归档整个主题 |
-| `umem_search(keyword, include_archive=true, limit?)` | 返回匹配片段、条目依据和关联主题，可限制为 1 至 100 条 |
+| `umem_search(keyword, include_archive=true, limit?, mode?, alternatives?, max_bytes?)` | 返回匹配片段、条目依据和关联主题，可限制为 1 至 100 条 |
 | `umem_restore(filename, entry_id?)` | 从冷归档恢复主题或条目 |
+
+搜索和复核的 MCP 返回数据默认上限为 16 KiB，可用 `max_bytes` 在 4096 到 65536 字节之间调整。预览固定为 16 KiB。按 UTF-8 JSON 正文计量，超出时优先保留完整候选及争议提示，用 `truncated` 标记。可缩小查询范围或按 ID 再查。完整文件读取和协议封装另计。
 
 ## 记忆如何写入和整理
 
@@ -156,9 +195,12 @@ updated: 2026-12-16
 ```sh
 uv sync --locked
 uv run pytest -v
+PYTHONPATH=src uv run python benchmarks/memory.py
 uv build
 ```
 
 测试隔离 HOME、CODEX_HOME 和 USER_MEM_DIR，使用临时 Git 仓库、真实 MCP stdio 子进程和禁用网络的 Dream 测试。
 
 [MIT License](LICENSE)
+
+[本地行为评测](benchmarks/memory.py) 在临时目录创建 12 组人工构造的默认值，每组检查精确命中、换一种表达时的前三名召回、无关查询、两个候选及提示、按版本修正，另测冲突能否跨批次持续可见。脚本还报告搜索延迟、返回字节数和启动上下文大小。可用不同版本的 src 目录作为 PYTHONPATH 对照。这个评测不调用模型，结果只反映检索和复核接口行为，未测量真实任务正确率或模型 Token 开销。

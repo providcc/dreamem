@@ -1,3 +1,4 @@
+import json
 import re
 from dataclasses import asdict
 from datetime import date
@@ -28,6 +29,33 @@ RELATIVE = re.compile(
 EVIDENCE = re.compile(r"<!-- dreamem:basis=(\w+)(?: (.*?))? -->\r?\n")
 
 
+META = re.compile(r"<!-- dreamem:meta (.*?) -->\r?\n")
+SOURCE = re.compile(r"src:[0-9a-f]{24}|turn:[0-9a-f]{16}")
+
+
+def metadata(scope="", exceptions="", last_verified=None, sources=()):
+    for value in (scope, exceptions):
+        if (
+            not isinstance(value, str)
+            or len(value) > 160
+            or any(x in value for x in ("<!--", "-->", "\r", "\n"))
+            or len(value.splitlines()) > 1
+        ):
+            raise ValueError("Scope and exceptions must be short single lines")
+    if (
+        not isinstance(sources, (tuple, list))
+        or len(sources) > 8
+        or any(not isinstance(s, str) or not SOURCE.fullmatch(s) for s in sources)
+    ):
+        raise ValueError("Expected at most eight src: or turn: references")
+    return {
+        "scope": scope,
+        "exceptions": exceptions,
+        "last_verified": as_date(last_verified) if last_verified is not None else None,
+        "sources": tuple(dict.fromkeys(sources)),
+    }
+
+
 def validate_evidence(basis, evidence):
     if basis is not None and basis not in get_args(Basis):
         raise ValueError("Unknown memory basis")
@@ -46,11 +74,7 @@ class PinnedIntegrityError(ValueError):
 
 
 def annotate(content: str, today: date) -> str:
-    if (
-        MARKER.search(content)
-        or "<!-- dreamem:basis=" in content
-        or not content.strip()
-    ):
+    if MARKER.search(content) or "<!-- dreamem:" in content or not content.strip():
         raise ValueError("Entry must be nonempty and contain no block markers")
     if RELATIVE.search(content) and not re.search(
         r"（记录于 \d{4}-\d\d-\d\d）", content
@@ -110,6 +134,13 @@ def parse(text: str) -> Topic:
                 basis, evidence = origin[1], origin[2] or ""
                 validate_evidence(basis, evidence)
                 body = body[origin.end() :]
+            extra = {}
+            if origin := META.match(body):
+                try:
+                    extra = metadata(**json.loads(origin[1]))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Invalid entry metadata") from exc
+                body = body[origin.end() :]
             topic.blocks.append(
                 Entry(
                     ident,
@@ -120,6 +151,7 @@ def parse(text: str) -> Topic:
                     block["ending"] or "",
                     basis,
                     evidence,
+                    **extra,
                 )
             )
         pos = block.end()
@@ -152,6 +184,13 @@ def render(topic: Topic) -> str:
             if b.basis:
                 detail = " " + b.evidence if b.evidence else ""
                 origin = f"<!-- dreamem:basis={b.basis}{detail} -->\n"
+            if extra := b.metadata():
+                metadata(**extra)
+                origin += (
+                    "<!-- dreamem:meta "
+                    + json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
+                    + " -->\n"
+                )
             chunks.append(
                 f"<!-- entry:{b.id} created:{b.created} updated:{b.updated} -->\n"
                 f"{origin}{b.content}\n<!-- /entry:{b.id} -->{b.ending}"

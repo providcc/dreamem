@@ -45,11 +45,27 @@ class Entry:
     ending: str = "\n"
     basis: Basis | None = None
     evidence: str = ""
+    scope: str = ""
+    exceptions: str = ""
+    last_verified: date | None = None
+    sources: tuple[str, ...] = ()
+
+    def metadata(self):
+        values = {
+            "scope": self.scope,
+            "exceptions": self.exceptions,
+            "last_verified": self.last_verified and self.last_verified.isoformat(),
+            "sources": list(self.sources),
+        }
+        return {k: v for k, v in values.items() if v}
 
     @property
     def revision(self):
         # Reads update topic counters, not the entry's content revision.
         fields = (self.id, self.content, self.basis or "", self.evidence)
+        # Preserve revisions of pre-upgrade entries.
+        if self.metadata():
+            fields += (self.scope, self.exceptions, self.last_verified, self.sources)
         return sha256(repr(fields).encode()).hexdigest()[:24]
 
 
@@ -82,6 +98,7 @@ class Signal:
     tags: list[str] = field(default_factory=list)
     description: str = ""
     evidence: str = ""
+    sources: tuple[str, ...] = ()
 
 
 @dataclass
@@ -92,3 +109,4 @@ class Patch:
     reason: str = ""
     basis: Basis | None = None
     evidence: str = ""
+    sources: tuple[str, ...] = ()
