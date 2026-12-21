@@ -6,7 +6,7 @@ from typing import get_args
 import yaml
 
 from .config import TopicType
-from .models import Entry, Frontmatter, Pin, Topic
+from .models import Basis, Entry, Frontmatter, Pin, Topic
 
 HEADER = re.compile(
     r"---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL
@@ -24,12 +24,33 @@ RELATIVE = re.compile(
 )
 
 
+# Keep the existing entry delimiter readable by older Dreamem installations.
+EVIDENCE = re.compile(r"<!-- dreamem:basis=(\w+)(?: (.*?))? -->\r?\n")
+
+
+def validate_evidence(basis, evidence):
+    if basis is not None and basis not in get_args(Basis):
+        raise ValueError("Unknown memory basis")
+    if (basis == "verified" and not evidence.strip()) or (evidence and not basis):
+        raise ValueError("Verified notes need evidence and evidence needs a basis")
+    if (
+        len(evidence) > 240
+        or len(evidence.splitlines()) > 1
+        or any(token in evidence for token in ("<!--", "-->", "\r", "\n"))
+    ):
+        raise ValueError("Evidence must be one short line without comment delimiters")
+
+
 class PinnedIntegrityError(ValueError):
     pass
 
 
 def annotate(content: str, today: date) -> str:
-    if MARKER.search(content) or not content.strip():
+    if (
+        MARKER.search(content)
+        or "<!-- dreamem:basis=" in content
+        or not content.strip()
+    ):
         raise ValueError("Entry must be nonempty and contain no block markers")
     if RELATIVE.search(content) and not re.search(
         r"（记录于 \d{4}-\d\d-\d\d）", content
@@ -84,6 +105,11 @@ def parse(text: str) -> Topic:
             topic.blocks.append(Pin(ident, block[0]))
         else:
             body = block["body"].removeprefix("\r\n").removeprefix("\n")
+            basis, evidence = None, ""
+            if origin := EVIDENCE.match(body):
+                basis, evidence = origin[1], origin[2] or ""
+                validate_evidence(basis, evidence)
+                body = body[origin.end() :]
             topic.blocks.append(
                 Entry(
                     ident,
@@ -92,6 +118,8 @@ def parse(text: str) -> Topic:
                     body.removesuffix("\n").removesuffix("\r"),
                     block[0].removesuffix(block["ending"] or ""),
                     block["ending"] or "",
+                    basis,
+                    evidence,
                 )
             )
         pos = block.end()
@@ -119,9 +147,14 @@ def render(topic: Topic) -> str:
         elif b.raw:
             chunks.append(b.raw + (b.ending if isinstance(b, Entry) else ""))
         else:
+            validate_evidence(b.basis, b.evidence)
+            origin = ""
+            if b.basis:
+                detail = " " + b.evidence if b.evidence else ""
+                origin = f"<!-- dreamem:basis={b.basis}{detail} -->\n"
             chunks.append(
                 f"<!-- entry:{b.id} created:{b.created} updated:{b.updated} -->\n"
-                f"{b.content}\n<!-- /entry:{b.id} -->{b.ending}"
+                f"{origin}{b.content}\n<!-- /entry:{b.id} -->{b.ending}"
             )
     return "".join(chunks)
 

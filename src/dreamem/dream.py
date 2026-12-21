@@ -5,16 +5,24 @@ from dataclasses import replace
 from datetime import datetime
 
 from .config import DELETIONS, MAX_TOPIC_FILES, TURN_BREAK, memory_dir
-from .file_io import log_error
+from .file_io import inbox_files, log_error, parse_cutoffs
 from .hook import STATE, due
-from .models import Entry
+from .knowledge import known_preferences, review
+from .models import Entry, Patch
 from .parser import annotate
-from .preferences import extract_signals, is_deleted_turn, plan_patches
+from .preferences import (
+    extract_signals,
+    is_deleted_turn,
+    plan_patches,
+    preference_dimension,
+    preference_key,
+)
 from .redactor import redact
 from .store import (
     NAME,
     Changes,
     Store,
+    _record_deleted_keys,
     add_block,
     ensure_dedicated,
     lock,
@@ -48,15 +56,17 @@ def route_signals(signals, tx):
             wanted = words(signal)
             scores = {}
             for key, meta in catalog.items():
+                if meta.type != name.split("_")[0]:
+                    continue
                 existing = words(meta)
                 scores[key] = len(existing & wanted) / max(1, len(existing | wanted))
-            if scores and (
-                len(catalog) >= MAX_TOPIC_FILES or max(scores.values()) >= 0.5
-            ):
-                name = max(
-                    scores,
-                    key=lambda k: (scores[k], catalog[k].type == name.split("_")[0]),
+            if scores and max(scores.values()) >= 0.5:
+                name = max(scores, key=scores.get)
+            elif len(catalog) >= MAX_TOPIC_FILES:
+                tx.notice(
+                    f"{name}: no matching topic and all slots are in use. Review manually."
                 )
+                continue
             else:
                 catalog[name] = new_topic(
                     name, signal.description, signal.tags, tx.today
@@ -81,7 +91,17 @@ def apply_entry_patches(tx, name, topic, patches):
             continue
         if patch.op == "ADD" and target is None:
             content = annotate(redact(patch.content), tx.today)
-            add_block(topic, Entry(new_id(), tx.today, tx.today, content))
+            add_block(
+                topic,
+                Entry(
+                    new_id(),
+                    tx.today,
+                    tx.today,
+                    content,
+                    basis=patch.basis,
+                    evidence=patch.evidence,
+                ),
+            )
         elif patch.op in ("UPDATE", "RETIRE") and target in mutable:
             old = mutable.pop(target)
             if patch.op == "RETIRE":
@@ -89,7 +109,12 @@ def apply_entry_patches(tx, name, topic, patches):
             else:
                 content = annotate(redact(patch.content), tx.today)
                 topic.blocks[topic.blocks.index(old)] = replace(
-                    old, content=content, updated=tx.today, raw=""
+                    old,
+                    content=content,
+                    updated=tx.today,
+                    raw="",
+                    basis=patch.basis,
+                    evidence=patch.evidence,
                 )
         else:
             continue
@@ -99,6 +124,85 @@ def apply_entry_patches(tx, name, topic, patches):
         topic.meta.updated = tx.today
         tx.put(name, topic)
     return reasons
+
+
+def _reaffirm(tx, name, block):
+    """A repeated preference is still in use, even if it needs no correction."""
+    meta = tx.catalog[name]
+    if meta.pinned or (block is not None and not isinstance(block, Entry)):
+        return
+    topic = tx.topic(name)
+    if block is not None and block.updated < tx.today:
+        entry = topic.entries[block.id]
+        topic.blocks[topic.blocks.index(entry)] = replace(
+            entry, updated=tx.today, raw=""
+        )
+    elif meta.last_used >= tx.today:
+        return
+    topic.meta.last_used = max(meta.last_used, tx.today)
+    tx.put(name, topic)
+
+
+def reconcile(tx, signals, changes, issues):
+    """Only explicit user statements can supersede a single unprotected inference."""
+    incoming = {}
+    other = []
+    for signal in signals:
+        if signal.is_project_specific or signal.confidence < 0.75:
+            continue
+        dimension = preference_dimension(signal.content)
+        if not dimension:
+            other.append(signal)
+        else:
+            incoming.setdefault(dimension, {})[signal.content] = signal
+    if not incoming:
+        return other
+    known = known_preferences(tx.topics())
+    for dim, options in incoming.items():
+        matches = known.get(dim, [])
+        if not matches and len(options) == 1:
+            other.extend(options.values())
+            continue
+        if len(options) == 1 and matches:
+            value = next(iter(options))
+            previous, name, block = matches[0]
+            if (
+                len(matches) == 1
+                and isinstance(block, Entry)
+                and block.basis == "inferred"
+                and not tx.catalog[name].pinned
+            ):
+                topic = tx.topic(name)
+                patch = Patch(
+                    "UPDATE",
+                    block.id,
+                    value,
+                    "explicit user correction",
+                    basis="user",
+                    evidence=options[value].evidence,
+                )
+                reasons = apply_entry_patches(tx, name, topic, [patch])
+                if previous != value:
+                    _record_deleted_keys(tx, {preference_key(previous)})
+                changes.setdefault(name, []).extend(reasons)
+                continue
+            if all(old == value for old, _, _ in matches):
+                for _, topic_name, entry in matches:
+                    _reaffirm(tx, topic_name, entry)
+                continue
+        refs = [f"{n}#{b.id}" if b else n for _, n, b in matches]
+        issues.append(
+            {
+                "kind": "incoming_conflict",
+                "dimension": dim,
+                "refs": refs,
+                "evidence": [s.evidence for s in options.values()],
+            }
+        )
+        tx.notice(
+            f"Review {dim} preferences: {' '.join(sorted(options))} {' '.join(refs)}".strip()
+        )
+    return other
 
 
 def snapshot(root):
@@ -114,21 +218,13 @@ def snapshot(root):
     }
 
 
-def inbox_files(root):
-    return sorted(
-        p
-        for p in safe_path(root, ".inbox").glob("*.md")
-        if not p.is_symlink() and p.is_file()
-    )
-
-
 def _read_inbox_bytes(path) -> bytes:
     with path.open("rb") as f:
         return f.read(65536)
 
 
 def inbox_turns(inbox, deletions):
-    for _, (raw, recorded_ns) in inbox.items():
+    for raw, recorded_ns in inbox.values():
         text = raw.decode("utf-8", errors="replace")[:4000]
         for turn in text.split(TURN_BREAK):
             if not is_deleted_turn(turn, recorded_ns, deletions):
@@ -169,18 +265,15 @@ def _run(root, now, force, dry_run):
     # Only this Dream can change last_dream_at. Concurrent inbox deliveries update the counter.
     original = snapshot(root)
     tx = Changes(root, now.date())
-    tx.cold_archive()
     changes = {}
     # Only remove files in this snapshot after Git has committed the batch.
     inbox = {p: (_read_inbox_bytes(p), p.stat().st_mtime_ns) for p in batch[:25]}
-    try:
-        deletions = json.loads(tx.get(DELETIONS) or "{}")
-        if not isinstance(deletions, dict):
-            deletions = {}
-    except ValueError:
-        deletions = {}
+    deletions = parse_cutoffs(tx.get(DELETIONS))
     signals = extract_signals(inbox_turns(inbox, deletions))
-    for name, group in route_signals(signals, tx).items():
+    issues = []
+    pending = reconcile(tx, signals, changes, issues)
+    tx.cold_archive()
+    for name, group in route_signals(pending, tx).items():
         first = group[0]
         topic = (
             tx.topic(name)
@@ -192,7 +285,7 @@ def _run(root, now, force, dry_run):
             tx.notice(f"{name}: {note}")
         reasons = apply_entry_patches(tx, name, topic, patches)
         if reasons:
-            changes[name] = reasons
+            changes.setdefault(name, []).extend(reasons)
 
     report = {
         "archived": tx.archived,
@@ -200,6 +293,9 @@ def _run(root, now, force, dry_run):
         "consumed": len(inbox),
         "files": sorted(tx.files),
     }
+    issues.extend(review(tx.topics()))
+    if issues:
+        report["review"] = {"count": len(issues), "items": issues[:10]}
     if dry_run:
         return report
     message = f"dream: archived {tx.archived}, updated {len(changes)}"

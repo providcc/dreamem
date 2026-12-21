@@ -52,6 +52,7 @@ def app():
             batches = 0
             merged_changes: dict[str, list[str]] = {}
             merged_files: set[str] = set()
+            reviews = []
             archived = 0
             consumed = 0
             for i in range(20):
@@ -62,12 +63,15 @@ def app():
                 archived += step["archived"]
                 consumed += step["consumed"]
                 merged_files.update(step["files"])
+                if "review" in step:
+                    reviews.append({"batch": batches, **step["review"]})
                 for fname, reasons in step["changes"].items():
                     merged_changes.setdefault(fname, []).extend(reasons)
                 if step["consumed"] < 25:
                     break
             if batches:
                 report = {
+                    **({"reviews": reviews} if reviews else {}),
                     "archived": archived,
                     "changes": merged_changes,
                     "consumed": consumed,
@@ -97,6 +101,7 @@ def app():
     def status():
         """Report location, counts and last Dream result."""
         from .config import ERROR_LOG
+        from .file_io import inbox_files
         from .hook import STATE
         from .store import safe_path
 
@@ -113,7 +118,7 @@ def app():
             "root": str(root),
             "active": len(tx.catalog),
             "archive": len(tx.names(True)),
-            "inbox": len(list(safe_path(root, ".inbox").glob("*.md"))),
+            "inbox": len(inbox_files(root)),
             "last_dream_at": state.get("last_dream_at"),
             "last_result": state.get("last_result"),
         }
@@ -127,6 +132,30 @@ def app():
             if lines:
                 payload["recent_errors"] = lines[-5:]
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    @cli.command()
+    def search(keyword: str, limit: int = 5, archive: bool = True):
+        """Find relevant passages and their sources in the memory notes."""
+        results = Store().search(keyword, archive, limit=limit)
+        typer.echo(json.dumps(results, ensure_ascii=False, indent=2))
+
+    @cli.command()
+    def review(focus: str | None = typer.Argument(None)):
+        """Find contradictions, duplicates, hypotheses and broken links without writing."""
+        typer.echo(json.dumps(Store().review(focus), ensure_ascii=False, indent=2))
+
+    @cli.command()
+    def replay(
+        keyword: str,
+        client: str | None = None,
+        transcript: str | None = None,
+        limit: int = 5,
+    ):
+        """Search pending turns or a single explicit client transcript locally."""
+        from .replay import replay as lookup
+
+        results = lookup(Store().root, keyword, client, transcript, limit)
+        typer.echo(json.dumps(results, ensure_ascii=False, indent=2))
 
     @cli.command()
     def inspect(filename: str | None = typer.Argument(None), archive: bool = False):

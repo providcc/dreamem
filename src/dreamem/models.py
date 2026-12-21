@@ -24,8 +24,15 @@ class Pin:
     raw: str
 
     @property
+    def content(self):
+        return self.raw.split("-->", 1)[1].rsplit("<!--", 1)[0].strip()
+
+    @property
     def digest(self):
         return sha256(self.raw.encode()).hexdigest()
+
+
+Basis = Literal["user", "verified", "inferred"]
 
 
 @dataclass(frozen=True)
@@ -36,6 +43,14 @@ class Entry:
     content: str
     raw: str = ""
     ending: str = "\n"
+    basis: Basis | None = None
+    evidence: str = ""
+
+    @property
+    def revision(self):
+        # Reads update topic counters, not the entry's content revision.
+        fields = (self.id, self.content, self.basis or "", self.evidence)
+        return sha256(repr(fields).encode()).hexdigest()[:24]
 
 
 @dataclass
@@ -66,6 +81,7 @@ class Signal:
     is_project_specific: bool
     tags: list[str] = field(default_factory=list)
     description: str = ""
+    evidence: str = ""
 
 
 @dataclass
@@ -74,3 +90,5 @@ class Patch:
     target_id: str | None = None
     content: str = ""
     reason: str = ""
+    basis: Basis | None = None
+    evidence: str = ""

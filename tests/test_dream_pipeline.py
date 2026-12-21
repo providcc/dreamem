@@ -94,7 +94,9 @@ def test_route():
         name = f"feedback_{i}.md"
         tx.catalog[name] = new_topic(name, str(i), [], DAY).meta
     s.tags = ["other"]
-    assert next(iter(route_signals([s], tx))) in tx.catalog
+    # Full capacity must never steer a new signal into an unrelated topic.
+    assert route_signals([s], tx) == {}
+    assert "no matching topic" in tx.files[".dream_notices.md"]
 
 
 def tree(root):

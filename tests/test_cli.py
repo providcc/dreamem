@@ -237,11 +237,107 @@ def test_opencode_upgrade_and_dream_drain_and_status_errors(tmp_path):
     cli("init")
     inbox = tmp_path / "memory/.inbox"
     for i in range(30):
-        (inbox / f"{i:02}.md").write_text("Always reply in Chinese" if i == 0 else f"msg {i}")
+        (inbox / f"{i:02}.md").write_text(
+            "Always reply in Chinese" if i == 0 else f"msg {i}"
+        )
     out = json.loads(cli("dream", "--force", "--drain"))
     assert out["consumed"] == 30 and out["batches"] == 2
     assert not list(inbox.iterdir())
 
-    (tmp_path / "memory" / ERROR_LOG).write_text("2026-12-18 dream RuntimeError: sample\n")
+    (tmp_path / "memory" / ERROR_LOG).write_text(
+        "2026-12-18 dream RuntimeError: sample\n"
+    )
     status = json.loads(cli("status"))
     assert status["recent_errors"] == ["2026-12-18 dream RuntimeError: sample"]
+
+
+def test_separate_history(tmp_path, monkeypatch):
+    from dreamem.config import memory_dir
+    from dreamem.git_ops import git
+    from dreamem.store import Store
+
+    root = tmp_path / "Documents" / "Memory"
+    repo = tmp_path / "history.git"
+    Store(root).init()
+    head = git(root, "rev-parse", "HEAD")
+    (root / ".git").rename(repo)
+    config = tmp_path / ".config/dreamem/storage.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"root": str(root), "git_dir": str(repo)}))
+    assert memory_dir() == tmp_path / "memory"  # explicit override wins
+    monkeypatch.delenv("USER_MEM_DIR")
+    assert json.loads(cli("status"))["root"] == str(root)
+    Store().save("profile_test.md", "profile", "test", "test entry")
+    assert git(root, "rev-parse", "HEAD^") == head
+    assert not (root / ".git").exists()
+    assert "profile_test.md" in cli("hook", "session-start", "--client", "codex")
+    (root / "profile_bad.md").symlink_to(root / "profile_test.md")
+    with pytest.raises(ValueError, match="Symlinks"):
+        Store().read(["profile_bad.md"])
+    (repo / "dreamem").unlink()
+    with pytest.raises(ValueError, match="existing Dreamem"):
+        Store(root).init()
+    assert not (root / ".git").exists()
+
+
+def test_unavailable_storage(tmp_path, monkeypatch):
+    from dreamem.config import memory_dir
+
+    monkeypatch.delenv("USER_MEM_DIR")
+    config = tmp_path / ".config/dreamem/storage.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"root": "~/missing", "git_dir": "~/local.git"}))
+    with pytest.raises(ValueError, match="existing Dreamem"):
+        memory_dir()
+    assert cli("hook", "session-start", "--client", "codex") == ""
+    assert not (tmp_path / "missing").exists()
+    assert not (tmp_path / ".user-memory").exists()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"root": "relative", "git_dir": "~/history"},
+        {"root": "~/data", "git_dir": "~/data/history"},
+        {"root": "~/history/data", "git_dir": "~/history"},
+    ],
+)
+def test_invalid_storage_does_not_initialize(tmp_path, monkeypatch, config):
+    from dreamem.store import Store
+
+    monkeypatch.delenv("USER_MEM_DIR")
+    path = tmp_path / ".config/dreamem/storage.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        Store().init()
+    assert cli("hook", "session-start", "--client", "codex") == ""
+    assert not (tmp_path / ".user-memory").exists()
+
+
+def test_cli_focused_review_replay_and_search(tmp_path):
+    from dreamem.store import Store
+
+    assert json.loads(cli("search", "design")) == []
+    assert not (tmp_path / "memory").exists()
+    st = Store()
+    st.save("feedback_test.md", "feedback", "design", "blue", basis="inferred")
+    (st.root / ".inbox/input.md").write_text("Always reply in English")
+    report = json.loads(cli("review", "blue"))
+    assert report["issues"][0]["kind"] == "unconfirmed"
+    assert report["notes"][0]["basis"] == "inferred"
+    info = json.loads(cli("replay", "English"))[0]
+    assert info["ref"].startswith("turn:")
+    cli("dream", "--force")
+    note = json.loads(cli("search", "英文", "--no-archive"))[0]
+    assert note["evidence"] == info["ref"]
+    transcript = tmp_path / ".codex/sessions/log.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        json.dumps({"role": "user", "content": "Always reply in English"})
+    )
+    evidence = json.loads(
+        cli("replay", info["ref"], "--transcript", str(transcript), "--client", "codex")
+    )
+    assert evidence[0]["snippet"] == "Always reply in English"

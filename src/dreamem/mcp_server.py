@@ -1,7 +1,10 @@
+import json
+
 from mcp.server.fastmcp import FastMCP
 
 from .config import TopicType
 from .hook import PROTOCOL
+from .models import Basis
 from .store import Store
 
 server = FastMCP(
@@ -12,8 +15,10 @@ server = FastMCP(
 
 
 @server.tool()
-def umem_list() -> str:
-    """Return the active user memory index in Markdown."""
+def umem_list(review: bool = False, focus: str | None = None) -> str:
+    """Return the index. review=true checks links, duplicates and conflicts. Pass focus keywords for relevant notes and issues."""
+    if review or focus:
+        return json.dumps(Store().review(focus), ensure_ascii=False)
     return Store().init()
 
 
@@ -31,21 +36,41 @@ def umem_save(
     entry_content: str,
     entry_id: str | None = None,
     tags: list[str] | None = None,
+    basis: Basis | None = None,
+    evidence: str = "",
+    expected_revision: str | None = None,
 ) -> dict:
-    """Append to <type>_<slug>.md or update an existing mutable entry by ID."""
-    return Store().save(filename, type, description, entry_content, entry_id, tags)
+    """Save reusable knowledge. Use basis=user for user statements, verified with a
+    short non-private evidence summary for tested facts, inferred for hypotheses.
+    For corrections pass entry_id and expected_revision from search. Re-read on conflict.
+    """
+    return Store().save(
+        filename,
+        type,
+        description,
+        entry_content,
+        entry_id,
+        tags,
+        basis=basis,
+        evidence=evidence,
+        expected_revision=expected_revision,
+    )
 
 
 @server.tool()
-def umem_delete(filename: str, entry_id: str | None = None) -> str:
+def umem_delete(
+    filename: str, entry_id: str | None = None, expected_revision: str | None = None
+) -> str:
     """Delete a mutable entry, or archive a whole topic if no ID is supplied."""
-    return Store().delete(filename, entry_id)
+    return Store().delete(filename, entry_id, expected_revision=expected_revision)
 
 
 @server.tool()
-def umem_search(keyword: str, include_archive: bool = True) -> list[dict]:
-    """Find all whitespace-separated words in the same Markdown file, ignoring case."""
-    return Store().search(keyword, include_archive)
+def umem_search(
+    keyword: str, include_archive: bool = True, limit: int | None = None
+) -> list[dict]:
+    """Rank notes containing all terms. Mixed hits span passages. Follow related topics as needed."""
+    return Store().search(keyword, include_archive, limit=limit)
 
 
 @server.tool()

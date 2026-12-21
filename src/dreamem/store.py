@@ -1,7 +1,8 @@
 import json
+import logging
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
@@ -19,7 +20,7 @@ from .config import (
     TARGET_LINES,
     memory_dir,
 )
-from .file_io import atomic, ensure_dedicated, lock, safe_path
+from .file_io import atomic, ensure_dedicated, inbox_dir, lock, parse_cutoffs, safe_path
 from .models import Entry, Frontmatter, Topic
 from .parser import (
     PinnedIntegrityError,
@@ -28,6 +29,7 @@ from .parser import (
     parse_header,
     pin_hashes,
     render,
+    validate_evidence,
     verify_pins,
 )
 from .preferences import preference_key
@@ -58,7 +60,12 @@ def index_for(catalog: dict[str, Frontmatter]):
     warning = "> Index truncated. Use umem_search to find omitted topics.\n"
     for name, meta in sorted(
         catalog.items(),
-        key=lambda item: (not item[1].pinned, -item[1].last_used.toordinal(), item[0]),
+        key=lambda item: (
+            not item[1].pinned,
+            -max(item[1].last_used, item[1].updated).toordinal(),
+            -item[1].hits,
+            item[0],
+        ),
     ):
         desc = " ".join(meta.description.split())[:140]
         pin = "[pinned]" if meta.pinned else ""
@@ -141,6 +148,26 @@ class Changes:
         validate(name, topic.meta.type)
         return topic
 
+    def topics(self):
+        return {name: self.topic(name) for name in sorted(self.catalog)}
+
+    def searchable_archive(self):
+        # A damaged historical note must not make the active store unsearchable.
+        # Check paths outside the recovery block. Writes and restore stay strict.
+        topics = {}
+        for name in self.names(True):
+            path = safe_path(self.root / "_archive", name)
+            try:
+                topic = parse(path.read_bytes().decode())
+                validate(name, topic.meta.type)
+            except ValueError:
+                logging.getLogger(__name__).warning(
+                    "Skipping invalid archive: %s", name
+                )
+                continue
+            topics[name] = topic
+        return topics
+
     def check_slot(self, name):
         if name not in self.catalog and len(self.catalog) >= MAX_TOPIC_FILES:
             raise ValueError(
@@ -148,7 +175,10 @@ class Changes:
             )
 
     def notice(self, text):
-        self.files[NOTICE] = (self.get(NOTICE) or "") + f"- {self.today} {text}\n"
+        current = self.get(NOTICE) or ""
+        line = f"- {self.today} {text}\n"
+        if line not in current:
+            self.files[NOTICE] = current + line
 
     def merge(self, dest, blocks):
         used = set(dest.entries) | {p.id for p in dest.pins}
@@ -235,11 +265,11 @@ class Changes:
                 continue
             grace = 60 if meta.type == "profile" else 0
             inactive = (self.today - max(meta.updated, meta.last_used)).days
-            if (meta.hits < 3 and inactive >= 120 + grace) or (
-                self.today - meta.last_used
-            ).days >= 180 + grace:
-                self.archive(name, self.topic(name))
-                continue
+            if (meta.hits < 3 and inactive >= 120 + grace) or inactive >= 180 + grace:
+                topic = self.topic(name)
+                if not topic.pins:
+                    self.archive(name, topic)
+                    continue
             raw = self.get(name)
             if len(raw.splitlines()) > 70:
                 topic = parse(raw)
@@ -295,8 +325,8 @@ class Store:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with lock(safe_path(self.root, ".store.lock")):
             ensure_dedicated(self.root)
-            for name in (".inbox", "_archive"):
-                safe_path(self.root, name).mkdir(mode=0o700, exist_ok=True)
+            safe_path(self.root, "_archive").mkdir(mode=0o700, exist_ok=True)
+            inbox_dir(self.root).mkdir(mode=0o700, parents=True, exist_ok=True)
             changes = Changes(self.root, self.today)
             git_ops.initialize(self.root)
             ignored = changes.get(".gitignore") or ""
@@ -340,18 +370,33 @@ class Store:
             return result
 
     def save(
-        self, filename, type, description, entry_content, entry_id=None, tags=None
+        self,
+        filename,
+        type,
+        description,
+        entry_content,
+        entry_id=None,
+        tags=None,
+        *,
+        basis=None,
+        evidence="",
+        expected_revision=None,
     ):
         validate(filename, type)
         description = " ".join(description.split())
         if not description:
             raise ValueError("Description must be non-empty")
-        if has_secret(entry_content) or has_secret(description):
-            raise ValueError("Refusing to store secrets or credentials in user memory")
+        validate_evidence(basis, evidence)
+        if expected_revision is not None and not entry_id:
+            raise ValueError("expected_revision requires an entry_id")
         if tags is not None:
             if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
                 raise ValueError("tags must be a list of strings")
             tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+        if any(
+            has_secret(v) for v in (entry_content, description, evidence, *(tags or []))
+        ):
+            raise ValueError("Refusing to store secrets or credentials in user memory")
         content = annotate(entry_content, self.today)
         with self.transaction(f"save: {filename}") as tx:
             tx.check_slot(filename)
@@ -362,32 +407,64 @@ class Store:
                     topic.meta.tags = tags
             else:
                 topic = new_topic(filename, description, tags, self.today)
-            if entry_id:
-                old = mutable(topic, entry_id)
-                topic.blocks[topic.blocks.index(old)] = replace(
-                    old, content=content, updated=self.today, raw=""
+            old = mutable(topic, entry_id, expected_revision) if entry_id else None
+            if topic.meta.pinned:
+                raise PinnedIntegrityError(f"{filename} is pinned. Edit manually.")
+            # Compare inside the store lock. Retry after a lost response is safe.
+            if old is None:
+                for current in topic.entries.values():
+                    if current.content.strip() == content.strip():
+                        return {
+                            "filename": filename,
+                            "entry_id": current.id,
+                            "archived": False,
+                            "duplicate": True,
+                            "revision": current.revision,
+                        }
+            if old:
+                if old.content == content and basis is None:
+                    basis, evidence = old.basis, old.evidence
+                new = replace(
+                    old,
+                    content=content,
+                    updated=self.today,
+                    raw="",
+                    basis=basis,
+                    evidence=evidence,
                 )
+                topic.blocks[topic.blocks.index(old)] = new
                 old_key = preference_key(old.content)
                 if old_key and old_key != preference_key(content):
                     _record_deleted_keys(tx, {old_key})
             else:
                 entry_id = new_id()
-                add_block(topic, Entry(entry_id, self.today, self.today, content))
+                new = Entry(
+                    entry_id,
+                    self.today,
+                    self.today,
+                    content,
+                    basis=basis,
+                    evidence=evidence,
+                )
+                add_block(topic, new)
             topic.meta.updated = self.today
             tx.put(filename, topic)
             return {
                 "filename": filename,
                 "entry_id": entry_id,
                 "archived": entry_id not in topic.entries,
+                "revision": new.revision,
             }
 
-    def delete(self, filename, entry_id=None):
+    def delete(self, filename, entry_id=None, *, expected_revision=None):
+        if expected_revision is not None and not entry_id:
+            raise ValueError("expected_revision requires an entry_id")
         with self.transaction(f"delete: {filename}") as tx:
             topic = tx.topic(filename)
             if topic.meta.pinned or (not entry_id and topic.pins):
                 raise PinnedIntegrityError("Pinned content. Edit manually.")
             if entry_id:
-                entry = mutable(topic, entry_id)
+                entry = mutable(topic, entry_id, expected_revision)
                 removed = [entry]
                 topic.blocks.remove(entry)
                 topic.meta.updated = self.today
@@ -405,35 +482,40 @@ class Store:
         with self.transaction("archive: cold topics and entries") as tx:
             return tx.cold_archive()
 
-    def search(self, keyword, include_archive=True):
-        words = keyword.casefold().split()
-        if not words:
-            raise ValueError("Provide at least one keyword")
-        results = []
-        with self.transaction(None) as tx:
-            for archive in [False, True] if include_archive else [False]:
-                for name in tx.names(archive):
-                    raw = tx.get(("_archive/" if archive else "") + name)
-                    text = raw.casefold()
-                    if all(w in text for w in words):
-                        pos = text.index(words[0])
-                        desc = ""
-                        if not archive and name in tx.catalog:
-                            desc = tx.catalog[name].description
-                        else:
-                            try:
-                                desc = parse_header(raw)[0].description
-                            except ValueError:
-                                desc = ""
-                        results.append(
-                            {
-                                "filename": name,
-                                "source": "archive" if archive else "active",
-                                "description": desc,
-                                "snippet": raw[max(0, pos - 60) : pos + 120],
-                            }
-                        )
-        return results
+    def _snapshot(self, include_archive):
+        # A lookup must not initialize an absent store or update usage counters.
+        ensure_dedicated(self.root)
+        guard = safe_path(self.root, ".store.lock")
+        with lock(guard) if guard.exists() else nullcontext():
+            tx = Changes(self.root, self.today)
+            return tx.topics(), tx.searchable_archive() if include_archive else {}
+
+    def search(self, keyword, include_archive=True, *, limit=None):
+        from .retrieval import search
+
+        return search(*self._snapshot(include_archive), keyword, limit)
+
+    def review(self, focus=None):
+        from .knowledge import connections, review
+        from .retrieval import search
+
+        topics, _ = self._snapshot(False)
+        links = connections(topics)
+        issues = review(topics)
+        if focus is None:
+            return {"issues": issues, "related": links}
+        hits = search(topics, {}, focus, limit=5)
+        names = {row["filename"] for row in hits}
+        names.update(other for row in hits for other in row.get("related", []))
+        return {
+            "notes": hits,
+            "related": {n: links[n] for n in sorted(names)},
+            "issues": [
+                i
+                for i in issues
+                if any(ref.split("#")[0] in names for ref in i["refs"])
+            ],
+        }
 
     def restore(self, filename, entry_id=None):
         with self.transaction(f"restore: {filename}") as tx:
@@ -466,19 +548,17 @@ class Store:
 
 
 def _record_deleted_keys(tx, keys):
-    try:
-        cutoffs = json.loads(tx.get(DELETIONS) or "{}")
-        if not isinstance(cutoffs, dict):
-            cutoffs = {}
-    except ValueError:
-        cutoffs = {}
+    cutoffs = parse_cutoffs(tx.get(DELETIONS))
     cutoffs.update(dict.fromkeys(keys, time.time_ns()))
     tx.files[DELETIONS] = json.dumps(cutoffs, indent=2) + "\n"
 
 
-def mutable(topic, ident):
+def mutable(topic, ident, expected_revision=None):
     if topic.meta.pinned or any(pin.id == ident for pin in topic.pins):
         raise PinnedIntegrityError("Pinned content. Edit manually.")
     if ident not in topic.entries:
         raise ValueError("Unknown entry ID")
-    return topic.entries[ident]
+    current = topic.entries[ident]
+    if expected_revision is not None and current.revision != expected_revision:
+        raise ValueError("Entry changed. Read the latest version before editing.")
+    return current

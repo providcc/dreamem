@@ -2,11 +2,16 @@ import os
 import subprocess
 from pathlib import Path
 
+from .config import history_dir
+
 
 def git(root: Path, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["PATH"] = os.pathsep.join([env.get("PATH") or os.defpath, os.defpath])
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    repo = history_dir(root)
+    if repo != root / ".git":
+        env.update(GIT_DIR=str(repo), GIT_WORK_TREE=str(root))
     return subprocess.run(
         ["git", "-c", "core.hooksPath=" + os.devnull, *args],
         cwd=root,
@@ -18,7 +23,7 @@ def git(root: Path, *args):
 
 
 def initialize(root: Path):
-    if not (root / ".git").exists():
+    if not history_dir(root).exists():
         git(root, "init", "-q")
         git(root, "config", "--local", "user.name", "dreamem")
         git(root, "config", "--local", "user.email", "dreamem@local")

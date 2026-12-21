@@ -50,6 +50,11 @@ def is_deleted_turn(text, recorded_ns, deletions):
     return cutoff is not None and recorded_ns <= cutoff
 
 
+def turn_ref(text):
+    """A content fingerprint, not a stored copy or a count of unique sessions."""
+    return "turn:" + sha256(text.strip().encode()).hexdigest()[:16]
+
+
 def extract_signals(sessions):
     found = {}
     for text in sessions:
@@ -61,6 +66,7 @@ def extract_signals(sessions):
                 False,
                 ["style", "language"],
                 "跨项目回复偏好",
+                turn_ref(text),
             )
     return list(found.values())
 
@@ -70,7 +76,8 @@ def plan_patches(topic, signals):
     existing = {
         preference(e.content, require_intent=False) for e in topic.entries.values()
     }
-    requested = {s.content for s in signals} - existing
+    sources = {s.content: s.evidence for s in signals}
+    requested = set(sources) - existing
     patches, conflicts = [], []
     for variants in _RULES.values():
         candidates = requested.intersection(variants)
@@ -79,8 +86,19 @@ def plan_patches(topic, signals):
         if topic.pins or len(candidates) > 1 or existing.intersection(variants):
             conflicts.extend(sorted(candidates))
         else:
+            value = candidates.pop()
             patches.append(
-                Patch("ADD", content=candidates.pop(), reason="explicit preference")
+                Patch(
+                    "ADD",
+                    content=value,
+                    reason="explicit preference",
+                    basis="user",
+                    evidence=sources[value],
+                )
             )
     note = "Review preferences: " + " ".join(conflicts) if conflicts else None
     return patches, note
+
+
+def preference_dimension(canonical):
+    return next((key for key, values in _RULES.items() if canonical in values), None)
